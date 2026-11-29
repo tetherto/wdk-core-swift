@@ -7,7 +7,8 @@ set -euo pipefail
 # Generates the worklet package an app needs next to the WdkCore Swift package:
 #
 #   1. copies the pinned JavaScript toolchain of this directory (package.json and
-#      package-lock.json) into <app root>/.wdk and installs it there,
+#      package-lock.json) into <app root>/.wdk and installs it there. The folder holds a
+#      .gitignore of its own, so git does not list it,
 #   2. runs wdk-worklet-bundler on the app's wdk.config.js, which writes the Swift package
 #      wdk-worklet next to the configuration: the bundle, the harness that starts it and the
 #      native addons. BareKit comes with that package, through bare-kit-swift. The bundler
@@ -202,6 +203,8 @@ fi
 # The pinned files are copied again only when this checkout pins something else than at the last
 # copy: the bundler's --install adds the wallet packages of the configuration to the copies.
 mkdir -p "$WORK_DIR"
+# The folder ignores itself, so the app's repository needs no rule for it.
+[ -f "$WORK_DIR/.gitignore" ] || printf '*\n' > "$WORK_DIR/.gitignore"
 pinned="$WORK_DIR/.pinned"
 if [ ! -f "$WORK_DIR/package.json" ] || [ ! -f "$pinned" ] || [ "$(cat "$pinned")" != "$(pinned_fingerprint)" ]; then
   cp "$JS_DIR/package.json" "$JS_DIR/package-lock.json" "$WORK_DIR/"

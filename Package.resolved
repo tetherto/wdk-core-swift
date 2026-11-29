@@ -1,5 +1,5 @@
 {
-  "originHash" : "f9e8def358a6eaa54832a477fbf821ac2130290bbf2c7a766082650b9780362c",
+  "originHash" : "1caedfa9a9ffb55730e1bafc565d28de3976b9b6353a6a1c411337ea60d11f9a",
   "pins" : [
     {
       "identity" : "bare-rpc-swift",

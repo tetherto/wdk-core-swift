@@ -12,6 +12,10 @@ let package = Package(
         .library(
             name: "WdkCore",
             targets: ["WdkCore"]
+        ),
+        .plugin(
+            name: "GenerateWdkWorklet",
+            targets: ["GenerateWdkWorklet"]
         )
     ],
     dependencies: [
@@ -30,6 +34,26 @@ let package = Package(
                 .product(name: "BareRPC", package: "bare-rpc-swift"),
                 .product(name: "BareStowHost", package: "bare-stow-host-swift"),
             ]
+        ),
+        // `swift package generate-wdk-worklet`, run on a package that depends on this one:
+        // generates its worklet package from its wdk.config.js and adds it to its manifest.
+        .plugin(
+            name: "GenerateWdkWorklet",
+            capability: .command(
+                intent: .custom(
+                    verb: "generate-wdk-worklet",
+                    description: "Generate the WDK worklet package from wdk.config.js and add it to the package"
+                ),
+                permissions: [
+                    .writeToPackageDirectory(
+                        reason: "Writes the worklet package (wdk-worklet), its toolchain (.wdk) and the dependency in Package.swift"
+                    ),
+                    .allowNetworkConnections(
+                        scope: .all(),
+                        reason: "Installs the bundler and the WDK packages named in wdk.config.js with npm"
+                    ),
+                ]
+            )
         ),
         // Runs without a worklet. The tests that need one are in Tests/Integration, a package
         // of its own, because they depend on the generated package.
