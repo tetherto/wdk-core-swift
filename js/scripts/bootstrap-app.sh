@@ -210,6 +210,9 @@ if [ ! -f "$WORK_DIR/package.json" ] || [ ! -f "$pinned" ] || [ "$(cat "$pinned"
   cp "$JS_DIR/package.json" "$JS_DIR/package-lock.json" "$WORK_DIR/"
   pinned_fingerprint > "$pinned"
 fi
+# SwiftPM makes the checkout of a dependency read-only, and cp keeps that on the copies, but
+# npm and the bundler's --install write to them.
+chmod u+w "$WORK_DIR/package.json" "$WORK_DIR/package-lock.json"
 
 echo "📦 Installing the pinned JavaScript toolchain ..."
 run_in_work_dir npm install --no-audit --no-fund --loglevel=error
