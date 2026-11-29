@@ -14,16 +14,19 @@
 import Foundation
 import PackagePlugin
 
-/// The command `swift package generate-wdk-worklet`.
+/// The command `generate-wdk-worklet`.
 ///
 /// Run on a package that depends on wdk-core-swift and has a `wdk.config.js` in its root:
 ///
 ///     swift package --allow-writing-to-package-directory --allow-network-connections all \
 ///       generate-wdk-worklet [--target <name>] [--generate-only]
 ///
-/// 1. Runs js/scripts/bootstrap-app.sh of this package on the root of that package. It installs
-///    the pinned JavaScript toolchain into `.wdk` and writes the Swift package `wdk-worklet`.
-/// 2. Adds `wdk-worklet` to the dependencies of the package's manifest and its product
+/// or, in Xcode, on an app project that has wdk-core-swift among its packages and a
+/// `wdk.config.js` next to the project file (see XcodeCommand.swift).
+///
+/// 1. Runs js/scripts/bootstrap-app.sh of this package on that folder. It installs the pinned
+///    JavaScript toolchain into `.wdk` and writes the Swift package `wdk-worklet`.
+/// 2. Adds `wdk-worklet` to the package's manifest, or to the project, and its product
 ///    `WdkWorklet` to a target. What is already there is left alone.
 ///
 /// Afterwards the target writes `import WdkWorklet` and `WdkCore()`.
@@ -31,14 +34,14 @@ import PackagePlugin
 struct GenerateWdkWorklet: CommandPlugin {
     /// The folder the generation script writes the package to, and the name of the package.
     /// Mirrors PACKAGE_DIR_NAME in js/scripts/bootstrap-app.sh.
-    private static let packageName = "wdk-worklet"
+    static let packageName = "wdk-worklet"
 
     /// The product of the generated package.
-    private static let productName = "WdkWorklet"
+    static let productName = "WdkWorklet"
 
     /// The folder the generation script keeps its toolchain in.
     /// Mirrors WORK_DIR_NAME in js/scripts/bootstrap-app.sh.
-    private static let workDirectoryName = ".wdk"
+    static let workDirectoryName = ".wdk"
 
     /// The checkout of wdk-core-swift this plugin was built from.
     private static let coreDirectory = URL(fileURLWithPath: #filePath)
@@ -49,38 +52,32 @@ struct GenerateWdkWorklet: CommandPlugin {
     /// - Throws: `PluginFailure` if an argument is not known, if the generation script or a
     ///   manifest edit fails, or if no target can be chosen for the dependency.
     func performCommand(context: PluginContext, arguments: [String]) async throws {
-        var extractor = ArgumentExtractor(arguments)
-        let generateOnly = extractor.extractFlag(named: "generate-only") > 0
-        let targetName = extractor.extractOption(named: "target").last
-        guard extractor.remainingArguments.isEmpty else {
-            throw PluginFailure(
-                "unexpected argument '\(extractor.remainingArguments[0])'. "
-                    + "Usage: generate-wdk-worklet [--target <name>] [--generate-only]"
-            )
-        }
-
+        let options = try Options(arguments)
         let root = URL(fileURLWithPath: context.package.directory.string)
-        let work = root.appendingPathComponent(Self.workDirectoryName)
         // Chosen before anything is generated, so a wrong or missing --target costs no install.
-        let target = generateOnly ? nil : try target(named: targetName, in: context.package)
+        let target = options.generateOnly
+            ? nil
+            : try target(named: options.targetNames.last, in: context.package)
 
-        try generate(root: root, work: work)
+        try generate(root: root)
 
         guard let target else {
             print("Package.swift was left alone (--generate-only).")
             return
         }
-        try addToManifest(context: context, root: root, work: work, target: target)
+        try addToManifest(context: context, root: root, target: target)
     }
 
-    /// Runs the generation script on the root of the package.
+    /// Runs the generation script on a folder that holds a `wdk.config.js`.
     ///
     /// - Throws: `PluginFailure` if the script fails, for example without a `wdk.config.js`.
-    private func generate(root: URL, work: URL) throws {
+    func generate(root: URL) throws {
+        let work = root.appendingPathComponent(Self.workDirectoryName)
         var environment = ProcessInfo.processInfo.environment
         // The sandbox of a plugin lets it write to the package folder only, and the default
         // cache of npm is in the home folder.
         environment["npm_config_cache"] = work.appendingPathComponent("npm-cache").path
+        environment["PATH"] = ToolPath.withNode(environment)
 
         let script = Self.coreDirectory.appendingPathComponent("js/scripts/bootstrap-app.sh")
         try run([script.path, "--app-root", root.path], in: root, environment: environment)
@@ -92,7 +89,6 @@ struct GenerateWdkWorklet: CommandPlugin {
     private func addToManifest(
         context: PluginContext,
         root: URL,
-        work: URL,
         target: SourceModuleTarget
     ) throws {
         let hasPackage = context.package.dependencies.contains { $0.package.id == Self.packageName }
@@ -107,7 +103,7 @@ struct GenerateWdkWorklet: CommandPlugin {
         // runs this plugin holds the lock of the package's build folder, and the sandbox keeps
         // the user-level folders of SwiftPM out of reach.
         let swift = try context.tool(named: "swift").path.string
-        let swiftpm = work.appendingPathComponent("swiftpm")
+        let swiftpm = root.appendingPathComponent(Self.workDirectoryName).appendingPathComponent("swiftpm")
         let edit = [
             swift, "package",
             "--scratch-path", swiftpm.appendingPathComponent("build").path,
@@ -135,8 +131,11 @@ struct GenerateWdkWorklet: CommandPlugin {
         } else {
             print("Package.swift: added \(Self.productName) to the target '\(target.name)'.")
         }
-        print("In that target: import \(Self.productName), then let wdk = WdkCore()")
+        print(Self.usageHint)
     }
+
+    /// What a target writes once it has the product.
+    static let usageHint = "In that target: import \(productName), then let wdk = WdkCore()"
 
     /// Returns the target that gets the dependency: the one named, or the only library or
     /// executable target of the package.
@@ -183,6 +182,28 @@ struct GenerateWdkWorklet: CommandPlugin {
         guard process.terminationStatus == 0 else {
             let name = URL(fileURLWithPath: command[0]).lastPathComponent
             throw PluginFailure("\(name) failed with status \(process.terminationStatus), see its output above")
+        }
+    }
+}
+
+/// The arguments of the command.
+struct Options {
+    /// The targets named with `--target`, in the order given.
+    let targetNames: [String]
+
+    /// Whether `--generate-only` was given: generate, and leave the manifest or project alone.
+    let generateOnly: Bool
+
+    /// - Throws: `PluginFailure` if an argument is not known.
+    init(_ arguments: [String]) throws {
+        var extractor = ArgumentExtractor(arguments)
+        generateOnly = extractor.extractFlag(named: "generate-only") > 0
+        targetNames = extractor.extractOption(named: "target")
+        guard extractor.remainingArguments.isEmpty else {
+            throw PluginFailure(
+                "unexpected argument '\(extractor.remainingArguments[0])'. "
+                    + "Usage: generate-wdk-worklet [--target <name>] [--generate-only]"
+            )
         }
     }
 }
