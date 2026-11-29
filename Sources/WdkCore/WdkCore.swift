@@ -12,172 +12,86 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 import Foundation
-import BareKit
-
-// MARK: - Pending Requests Actor
-
-/// Thread-safe storage for in-flight JSON-RPC continuations, keyed by request ID.
-/// The reader loop resolves/rejects entries; callers register before sending.
-/// Once the reader loop has failed, no response can arrive, so no request is accepted.
-private actor PendingRequests {
-    private var continuations: [Int: CheckedContinuation<[String: Any], Error>] = [:]
-    private var readerError: Error?
-
-    /// Stores `continuation` until the response with `id` arrives.
-    /// - Returns: `false` if the reader loop has failed. The continuation was then resumed
-    ///   with the error that ended the loop, and the request must not be sent.
-    func register(id: Int, continuation: CheckedContinuation<[String: Any], Error>) -> Bool {
-        if let readerError {
-            continuation.resume(throwing: readerError)
-            return false
-        }
-
-        continuations[id] = continuation
-        return true
-    }
-
-    func resolve(id: Int, with response: [String: Any]) {
-        continuations.removeValue(forKey: id)?.resume(returning: response)
-    }
-
-    func reject(id: Int, with error: Error) {
-        continuations.removeValue(forKey: id)?.resume(throwing: error)
-    }
-
-    /// Records `error` as the failure of the reader loop and rejects every in-flight request
-    /// with it. Requests registered afterwards are refused with the same error.
-    func readerFailed(with error: Error) {
-        readerError = error
-        for (_, continuation) in continuations {
-            continuation.resume(throwing: error)
-        }
-        continuations.removeAll()
-    }
-}
+import BareRPC
+import BareStowHost
 
 // MARK: - WdkCore
 
-/// Swift client for WDK operations via JSON-RPC 2.0
-/// Handles worklet lifecycle and IPC communication internally.
-/// Supports concurrent calls via ID-based response multiplexing.
-/// If reading from the worklet fails, the calls in flight and every later call on the
-/// instance throw the error that ended the reading. The instance does not recover; create a
+/// Swift client for WDK operations
+/// Sends each call to the worklet as a bare-rpc command and returns its answer.
+/// Supports concurrent calls: bare-rpc matches each answer to its request.
+/// The worklet starts with the first call made on the instance. If it cannot start, that
+/// call throws and the next call tries again.
+/// If the session with the worklet fails, the calls in flight and every later call on the
+/// instance throw the error that ended it. The instance does not recover; create a
 /// new one and initialize it again.
 public class WdkCore {
-    private let worklet: Worklet
-    private var ipc: IPC?
-    private var requestId: Int = 0
-    private let requestIdQueue = DispatchQueue(label: "com.wdk.requestId")
-    private var isWorkletStarted = false
-    private let bundleName: String
-    private let bundlePath: String?
-
-    private let pending = PendingRequests()
-    private var readerLoopStarted = false
-
-    private var initializationTask: Task<Void, Error>?
-    private let initLock = NSLock()
-
-    // Read buffer for framing (owned exclusively by the reader loop)
-    private var readBuffer = Data()
-
-    // Write serialization via AsyncStream FIFO queue
-    private var writeContinuation: AsyncStream<WriteRequest>.Continuation?
-    private var writerLoopStarted = false
-
-    private struct WriteRequest {
-        let data: Data
-        let continuation: CheckedContinuation<Void, Error>
+    /// The commands of the worklet, by their bare-rpc id.
+    private enum Command: UInt {
+        case workletStart = 1
+        case dispose = 2
+        case callMethod = 3
+        case generateEntropyAndEncrypt = 4
+        case getMnemonicFromEntropy = 5
+        case initializeWDK = 6
+        case getSeedAndEntropyFromMnemonic = 7
+        case registerWallet = 8
+        case registerProtocol = 9
     }
 
-    /// Initialize WdkCore
-    ///
-    /// The worklet bundle is loaded by the first call made on the instance. If the bundle
-    /// cannot be found or read, that call throws and the next call tries again.
-    /// - Parameters:
-    ///   - bundleName: Name of the worklet bundle (default: platform-specific - "wdk-worklet.macos" on macOS, "wdk-worklet.mobile" on iOS)
-    ///   - bundlePath: Optional explicit path to the bundle. If provided, this takes precedence over auto-detection.
-    public init(bundleName: String? = nil, bundlePath: String? = nil) {
-        self.worklet = Worklet()
+    /// The code reported for an error the worklet sent without one.
+    private static let unknownErrorCode = "UNKNOWN"
 
-        #if os(macOS)
-        self.bundleName = bundleName ?? "wdk-worklet.macos"
-        #else
-        self.bundleName = bundleName ?? "wdk-worklet.mobile"
-        #endif
-        self.bundlePath = bundlePath
+    private let start: WdkWorkletStart
+
+    private var initializationTask: Task<WdkSession, Error>?
+    private let initLock = NSLock()
+
+    /// Creates a core that gets its worklet from `start`.
+    ///
+    /// The worklet is started by the first call made on the instance. If `start` throws,
+    /// that call throws the same error and the next call runs `start` again.
+    /// - Parameter start: Starts a worklet and returns its session. It runs once, unless it
+    ///   throws.
+    public init(start: @escaping WdkWorkletStart) {
+        self.start = start
     }
 
     deinit {
-        writeContinuation?.finish()
-        if isWorkletStarted {
-            // In this order: closing the IPC first aborts the process on JavaScriptCore.
-            worklet.terminate()
-            ipc?.close()
-        }
-    }
+        guard let initializationTask else { return }
 
-    /// Get the bundle path using 3-tier lookup:
-    /// 1. Explicit bundlePath parameter (highest priority)
-    /// 2. Auto-detect in Bundle.main (for consumer custom bundles)
-    /// 3. Fallback to module/test bundles
-    private func getBundlePath() -> String? {
-        if let explicitPath = bundlePath {
-            return explicitPath
+        // Through the IPC handle, which lets the worklet stop by itself and only kills it if
+        // it does not. A start that is still running is waited for, so its worklet is stopped too.
+        Task {
+            guard let session = try? await initializationTask.value else { return }
+            await session.ipc.terminate()
         }
-
-        if let mainPath = Bundle.main.path(forResource: bundleName, ofType: "bundle") {
-            return mainPath
-        }
-
-        #if os(macOS)
-        let testPath = FileManager.default.currentDirectoryPath
-            + "/Tests/Resources/macos/\(bundleName).bundle"
-        if FileManager.default.fileExists(atPath: testPath) {
-            return testPath
-        }
-        #endif
-
-        return nil
     }
 
     /// Returns the shared initialization task, creating one if needed.
     /// Synchronous so that NSLock is never held across a suspension point.
-    private func resolveInitTask() -> Task<Void, Error>? {
+    private func resolveInitTask() -> Task<WdkSession, Error> {
         initLock.lock()
         defer { initLock.unlock() }
 
-        if isWorkletStarted { return nil }
         if let existing = initializationTask { return existing }
 
-        let newTask = Task<Void, Error> {
-            guard let fullPath = self.getBundlePath() else {
-                throw WDKError.bundleNotFound("Bundle not found: \(self.bundleName)")
-            }
-
-            let bundleData = try Data(contentsOf: URL(fileURLWithPath: fullPath))
-            self.worklet.start(filename: fullPath, source: bundleData)
-
-            self.ipc = IPC(worklet: self.worklet)
-            self.startReaderLoop()
-            self.startWriterLoop()
-
-            // Last step, so a caller that sees the flag set finds IPC, the reader and the
-            // writer in place. Under the lock because resolveInitTask() reads it under the lock.
-            self.initLock.withLock { self.isWorkletStarted = true }
+        // The core registers no handler yet: the worklet sends it nothing but answers.
+        let newTask = Task<WdkSession, Error> { [start] in
+            try await start { _ in }
         }
         initializationTask = newTask
         return newTask
     }
 
-    /// Ensures the worklet and IPC are initialized exactly once,
+    /// Returns the session with the worklet, starting the worklet exactly once
     /// even when multiple callers race on the first call.
-    /// A failed initialization is not kept: the callers that were waiting for it
+    /// A failed start is not kept: the callers that were waiting for it
     /// receive its error, and the next call starts a new one.
-    private func ensureWorkletStarted() async throws {
-        guard let task = resolveInitTask() else { return }
+    private func ensureWorkletStarted() async throws -> WdkSession {
+        let task = resolveInitTask()
         do {
-            try await task.value
+            return try await task.value
         } catch {
             discardInitTask(task)
             throw error
@@ -185,10 +99,8 @@ public class WdkCore {
     }
 
     /// Forgets `task` after it failed, unless a newer initialization already replaced it.
-    /// Nothing else has to be undone: initialization can only fail while locating or
-    /// reading the bundle, which happens before the worklet starts.
     /// Synchronous so that NSLock is never held across a suspension point.
-    private func discardInitTask(_ task: Task<Void, Error>) {
+    private func discardInitTask(_ task: Task<WdkSession, Error>) {
         initLock.lock()
         defer { initLock.unlock() }
 
@@ -197,164 +109,41 @@ public class WdkCore {
         }
     }
 
-    // MARK: - Private Helper Methods
-
-    private func nextRequestId() -> Int {
-        requestIdQueue.sync {
-            requestId += 1
-            return requestId
-        }
-    }
-
-    // MARK: - Reader Loop
-
-    /// Single persistent task that reads all incoming framed messages
-    /// and dispatches each to the correct caller via the pending requests map.
-    private func startReaderLoop() {
-        guard !readerLoopStarted else { return }
-        readerLoopStarted = true
-
-        Task { [weak self] in
-            do {
-                while true {
-                    guard let self else { break }
-                    let data = try await self.readFramed()
-
-                    guard let obj = try? JSONSerialization.jsonObject(with: data, options: []) as? [String: Any],
-                          let id = obj["id"] as? Int else {
-                        continue
-                    }
-
-                    await self.pending.resolve(id: id, with: obj)
-                }
-            } catch {
-                await self?.pending.readerFailed(with: error)
-            }
-        }
-    }
-
-    // MARK: - Writer Loop
-
-    /// Single persistent task that serializes all outgoing writes through a FIFO queue.
-    /// Prevents interleaved writes when multiple calls are in flight.
-    private func startWriterLoop() {
-        guard !writerLoopStarted else { return }
-        writerLoopStarted = true
-
-        let (stream, continuation) = AsyncStream<WriteRequest>.makeStream()
-        self.writeContinuation = continuation
-
-        Task { [weak self] in
-            for await request in stream {
-                guard let self = self, let ipc = self.ipc else {
-                    request.continuation.resume(throwing: WDKError.ipcError("IPC not initialized"))
-                    continue
-                }
-                do {
-                    try await ipc.write(data: request.data)
-                    request.continuation.resume()
-                } catch {
-                    request.continuation.resume(throwing: error)
-                }
-            }
-        }
-    }
-
-    // MARK: - Framing Methods
-
-    /// Write a length-prefixed framed message via the serialized writer queue.
-    private func writeFramed(data: Data) async throws {
-        var length = UInt32(data.count).bigEndian
-        let lengthData = Data(bytes: &length, count: 4)
-        let frame = lengthData + data
-
-        guard let writeContinuation else {
-            throw WDKError.ipcError("IPC not initialized")
-        }
-
-        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
-            writeContinuation.yield(WriteRequest(data: frame, continuation: continuation))
-        }
-    }
-
-    /// Read a length-prefixed framed message (only called from the reader loop)
-    private func readFramed() async throws -> Data {
-        let lengthData = try await readExactly(bytes: 4)
-        let length = lengthData.withUnsafeBytes {
-            $0.loadUnaligned(as: UInt32.self).bigEndian
-        }
-
-        guard length > 0 && length < 10_000_000 else {
-            throw WDKError.ipcError("Invalid message length: \(length)")
-        }
-
-        return try await readExactly(bytes: Int(length))
-    }
-
-    /// Read exactly N bytes, buffering as needed (only called from the reader loop)
-    private func readExactly(bytes: Int) async throws -> Data {
-        guard let ipc = self.ipc else {
-            throw WDKError.ipcError("IPC not initialized")
-        }
-
-        while readBuffer.count < bytes {
-            guard let chunk = try await ipc.read() else {
-                throw WDKError.ipcError("Connection closed while reading")
-            }
-            readBuffer.append(chunk)
-        }
-
-        let result = readBuffer.prefix(bytes)
-        readBuffer = readBuffer.dropFirst(bytes)
-        return Data(result)
-    }
-
     // MARK: - Core RPC Call
 
-    /// Send a JSON-RPC request and await its response, matched by ID.
+    /// Converts the error the worklet rejected a request with. Its message is the JSON of a
+    /// structured error, which carries the code and the message of what was thrown.
+    private static func rpcError(from error: RPCRemoteError) -> WDKError {
+        let structured = error.message.data(using: .utf8)
+            .flatMap { try? JSONSerialization.jsonObject(with: $0, options: []) as? [String: Any] }
+        let code = structured?["code"] as? String ?? error.code
+
+        return .rpcError(
+            code: code.isEmpty ? unknownErrorCode : code,
+            message: structured?["message"] as? String ?? error.message
+        )
+    }
+
+    /// Send a command to the worklet and await its response.
     /// Multiple concurrent calls are supported -- each gets its own response.
-    private func call(method: String, params: [String: Any]) async throws -> [String: Any] {
-        try await ensureWorkletStarted()
+    private func call(_ command: Command, params: [String: Any]) async throws -> [String: Any] {
+        let session = try await ensureWorkletStarted()
 
-        let id = nextRequestId()
+        let requestData = try JSONSerialization.data(withJSONObject: params, options: [])
 
-        let request: [String: Any] = [
-            "jsonrpc": "2.0",
-            "id": id,
-            "method": method,
-            "params": params
-        ]
-
-        let requestData = try JSONSerialization.data(withJSONObject: request, options: [])
-
-        let response: [String: Any] = try await withCheckedThrowingContinuation { continuation in
-            Task {
-                guard await self.pending.register(id: id, continuation: continuation) else {
-                    return
-                }
-
-                do {
-                    try await self.writeFramed(data: requestData)
-                } catch {
-                    await self.pending.reject(id: id, with: error)
-                }
-            }
+        let responseData: Data?
+        do {
+            responseData = try await session.rpc.request(command.rawValue, data: requestData)
+        } catch let error as RPCRemoteError {
+            throw Self.rpcError(from: error)
+        } catch let error as CancellationError {
+            throw error
+        } catch {
+            throw WDKError.ipcError(String(describing: error))
         }
 
-        if let error = response["error"] as? [String: Any] {
-            let errorMessage = error["message"] as? String ?? "Unknown error"
-            let errorCode: String
-            if let code = error["code"] as? String {
-                errorCode = code
-            } else if let code = error["code"] as? Int {
-                errorCode = String(code)
-            } else {
-                errorCode = "UNKNOWN"
-            }
-            throw WDKError.rpcError(code: errorCode, message: errorMessage)
-        }
-
-        guard let result = response["result"] as? [String: Any] else {
+        guard let responseData,
+              let result = try? JSONSerialization.jsonObject(with: responseData, options: []) as? [String: Any] else {
             throw WDKError.invalidResponse("Missing result in response")
         }
 
@@ -367,14 +156,14 @@ public class WdkCore {
     /// Note: This is called automatically on first use, but can be called explicitly
     /// to ensure the worklet is initialized before other operations.
     public func workletStart() async throws {
-        _ = try await call(method: "workletStart", params: [:])
+        _ = try await call(.workletStart, params: [:])
     }
 
     /// Generate entropy and encrypt it (for new wallet creation)
     /// - Parameter wordCount: Number of words for mnemonic (12 or 24)
     /// - Returns: Encrypted entropy result
     public func generateEntropyAndEncrypt(wordCount: Int) async throws -> EntropyResult {
-        let result = try await call(method: "generateEntropyAndEncrypt", params: [
+        let result = try await call(.generateEntropyAndEncrypt, params: [
             "wordCount": wordCount
         ])
 
@@ -397,7 +186,7 @@ public class WdkCore {
     ///   - encryptionKey: Base64-encoded encryption key
     /// - Returns: Mnemonic phrase
     public func getMnemonicFromEntropy(encryptedEntropy: String, encryptionKey: String) async throws -> String {
-        let result = try await call(method: "getMnemonicFromEntropy", params: [
+        let result = try await call(.getMnemonicFromEntropy, params: [
             "encryptedEntropy": encryptedEntropy,
             "encryptionKey": encryptionKey
         ])
@@ -413,7 +202,7 @@ public class WdkCore {
     /// - Parameter mnemonic: BIP39 mnemonic phrase
     /// - Returns: Encrypted seed and entropy
     public func getSeedAndEntropyFromMnemonic(mnemonic: String) async throws -> SeedAndEntropyResult {
-        let result = try await call(method: "getSeedAndEntropyFromMnemonic", params: [
+        let result = try await call(.getSeedAndEntropyFromMnemonic, params: [
             "mnemonic": mnemonic
         ])
 
@@ -436,7 +225,7 @@ public class WdkCore {
     ///   - encryptedSeed: Base64-encoded encrypted seed
     ///   - config: WDK configuration JSON string
     public func initializeWDK(encryptionKey: String, encryptedSeed: String, config: String) async throws {
-        _ = try await call(method: "initializeWDK", params: [
+        _ = try await call(.initializeWDK, params: [
             "encryptionKey": encryptionKey,
             "encryptedSeed": encryptedSeed,
             "config": config
@@ -450,7 +239,8 @@ public class WdkCore {
     ///   - accountIndex: Account index (default: 0)
     ///   - args: Optional arguments as JSON string
     ///   - options: Optional options as JSON string
-    /// - Returns: Result as Any (can be String, Number, Array, Dictionary, etc.)
+    /// - Returns: Result as Any (can be String, Number, Array, Dictionary, etc.), parsed from
+    ///   the JSON the worklet answers with
     public func callMethod(
         methodName: String,
         network: String,
@@ -472,9 +262,13 @@ public class WdkCore {
             params["options"] = options
         }
 
-        let result = try await call(method: "callMethod", params: params)
+        let result = try await call(.callMethod, params: params)
 
-        guard let methodResult = result["result"] else {
+        // The worklet sends the result of the method as JSON text.
+        guard let resultJSON = result["result"] as? String,
+              let methodResult = try? JSONSerialization.jsonObject(
+                with: Data(resultJSON.utf8), options: [.fragmentsAllowed]
+              ) else {
             throw WDKError.invalidResponse("Invalid callMethod response")
         }
 
@@ -484,7 +278,7 @@ public class WdkCore {
     /// Register additional wallet(s) to an already initialized WDK instance
     /// - Parameter config: Wallet configuration JSON string
     public func registerWallet(config: String) async throws -> [String] {
-        let result = try await call(method: "registerWallet", params: [
+        let result = try await call(.registerWallet, params: [
             "config": config
         ])
 
@@ -503,7 +297,7 @@ public class WdkCore {
     /// Register protocol to an already initialized WDK instance
     /// - Parameter config: Protocol configuration JSON string
     public func registerProtocol(config: String) async throws {
-        _ = try await call(method: "registerProtocol", params: [
+        _ = try await call(.registerProtocol, params: [
             "config": config
         ])
     }
@@ -519,7 +313,7 @@ public class WdkCore {
         if !blockchains.isEmpty {
             params["blockchains"] = blockchains
         }
-        _ = try await call(method: "dispose", params: params)
+        _ = try await call(.dispose, params: params)
     }
 
     // MARK: - Convenience Methods
