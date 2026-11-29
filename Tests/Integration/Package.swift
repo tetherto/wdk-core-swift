@@ -12,6 +12,8 @@ let package = Package(
         .macOS(.v13)
     ],
     dependencies: [
+        // The generated package names wdk-core-swift by URL and version. This path takes its
+        // place, so the tests run the sources of this checkout.
         .package(name: "wdk-core-swift", path: "../.."),
         .package(path: "wdk-worklet")
     ],

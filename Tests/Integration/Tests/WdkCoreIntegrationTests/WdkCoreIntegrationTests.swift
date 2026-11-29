@@ -1,27 +1,19 @@
 import Testing
 import Foundation
-import WdkCore
 import WdkWorklet
 
 /// Test suite for WdkCore functionality against a real worklet
 /// These tests need the worklet package next to Package.swift (wdk-worklet, generated with
 /// wdk-worklet-bundler from wdk.config.js) and the addon frameworks on the loader path.
 /// Run them via ./Scripts/test-with-frameworks.sh. See "Running the Tests" in the README.
-
-/// The seconds a test waits for the worklet to be ready.
-private let startTimeout: TimeInterval = 20
-
-/// Starts the worklet of the generated package.
-private let startWorklet: WdkWorkletStart = { register in
-    let started = try await WdkWorklet.start(timeout: startTimeout, handlers: register)
-    return WdkSession(rpc: started.rpc, ipc: started.ipc)
-}
+/// They create the core as an app does: WdkWorklet is the only import, and `WdkCore()` is the
+/// initializer js/client-extension.js adds to the generated package.
 
 // MARK: - Standalone WDK Test
 
 @Test("Minimal WDK bundle load", .timeLimit(.minutes(1)))
 func testMinimalWDKBundleLoad() async throws {
-    let wdk = WdkCore(start: startWorklet)
+    let wdk = WdkCore()
     let result = try await wdk.generateEntropyAndEncrypt(wordCount: 12)
     #expect(!result.encryptionKey.isEmpty)
 }
@@ -32,7 +24,7 @@ func testMinimalWDKBundleLoad() async throws {
 struct WDKOperationTests {
     // Single shared instance — worklet starts once and stays running, so the
     // suite does not pay a start per test.
-    nonisolated(unsafe) static let wdk = WdkCore(start: startWorklet)
+    nonisolated(unsafe) static let wdk = WdkCore()
 
     @Test("Worklet starts successfully")
     func testWorkletStarts() async throws {
@@ -46,7 +38,7 @@ struct WDKOperationTests {
     @Test("A second instance works next to the shared one")
     func testSecondInstance() async throws {
         // A separate instance, with a worklet of its own next to the shared one.
-        let wdk = WdkCore(start: startWorklet)
+        let wdk = WdkCore()
         let result = try await wdk.generateEntropyAndEncrypt(wordCount: 12)
         #expect(!result.encryptionKey.isEmpty)
     }

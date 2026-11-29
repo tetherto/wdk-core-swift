@@ -10,9 +10,12 @@ set -euo pipefail
 #      package-lock.json) into <app root>/.wdk and installs it there,
 #   2. runs wdk-worklet-bundler on the app's wdk.config.js, which writes the Swift package
 #      wdk-worklet next to the configuration: the bundle, the harness that starts it and the
-#      native addons. BareKit comes with that package, through bare-kit-swift.
+#      native addons. BareKit comes with that package, through bare-kit-swift. The bundler
+#      also adds what client-extension.js holds: the dependency on WdkCore and the
+#      initializer `WdkCore()` that starts the worklet of the package.
 #
-# Nothing is written into this checkout. The app adds wdk-worklet as a local package.
+# Nothing is written into this checkout. The app adds wdk-worklet as a local package; its
+# module WdkWorklet brings WdkCore with it.
 #
 # It is the single entry point for a consumer app (called from the XcodeGen
 # preGenCommand, see the README) and for this repository's tests (called
@@ -49,6 +52,8 @@ readonly JS_DIR
 CORE_DIR="$(dirname "$JS_DIR")"
 readonly CORE_DIR
 readonly CORE_REF_FILE="$CORE_DIR/.wdk-core-ref"
+# What this package adds to the client the bundler generates.
+readonly CLIENT_EXTENSION="$JS_DIR/client-extension.js"
 # Name of the folder, in the app root, that holds the installed toolchain.
 readonly WORK_DIR_NAME=".wdk"
 # Name of the folder the bundler writes the package to, next to the configuration.
@@ -128,7 +133,8 @@ pinned_fingerprint() {
 fingerprint() {
   {
     printf 'package=%s\n' "$PACKAGE_DIR"
-    cat "$CONFIG" "$JS_DIR/package.json" "$JS_DIR/package-lock.json" "$JS_DIR"/scripts/*.sh
+    cat "$CONFIG" "$JS_DIR/package.json" "$JS_DIR/package-lock.json" "$CLIENT_EXTENSION" \
+      "$JS_DIR"/scripts/*.sh
   } | shasum -a 256 | cut -d' ' -f1
 }
 
@@ -208,7 +214,8 @@ run_in_work_dir npm install --no-audit --no-fund --loglevel=error
 log="$WORK_DIR/generate.log"
 echo "🔧 Generating the worklet package ..."
 if ! run_in_work_dir node_modules/.bin/wdk-worklet-bundler generate \
-  --config "$CONFIG" --project-root "$WORK_DIR" --install </dev/null >"$log" 2>&1; then
+  --config "$CONFIG" --project-root "$WORK_DIR" --client-extension "$CLIENT_EXTENSION" \
+  --install </dev/null >"$log" 2>&1; then
   tail -n 40 "$log" >&2
   die "the bundler failed (full log: $log)"
 fi
@@ -223,4 +230,5 @@ fingerprint > "$stamp"
 addon_count="$(find "$PACKAGE_DIR" -maxdepth 2 -name '*.xcframework' | wc -l | tr -d ' ')"
 echo "✅ WDK worklet package ready"
 echo "   package  $PACKAGE_DIR ($addon_count addons)"
-echo "   add it to your project as a local package and link its product WdkWorklet"
+echo "   add it to your project as a local package, link its product WdkWorklet,"
+echo "   then: import WdkWorklet / let wdk = WdkCore()"
