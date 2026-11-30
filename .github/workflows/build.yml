@@ -1,0 +1,38 @@
+name: build
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: Test / macOS
+    # Apple silicon: bare-kit-swift does not link for x86_64 yet.
+    runs-on: macos-26
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      # The image brings Xcode and a Node.js that the bundler accepts (^22.21.0 or >=24.9.0).
+      - name: Show the toolchain
+        run: |
+          xcodebuild -version
+          swift --version
+          node --version
+
+      - name: Build the library for the iOS simulator
+        run: xcodebuild build -scheme WdkCore -destination 'generic/platform=iOS Simulator'
+
+      # The unit tests, then the tests against a real worklet on V8. The second part installs
+      # the pinned JavaScript toolchain and generates the worklet package first.
+      - name: Run the tests
+        run: Scripts/test-with-frameworks.sh
