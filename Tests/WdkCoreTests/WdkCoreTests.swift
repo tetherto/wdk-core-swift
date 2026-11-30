@@ -48,9 +48,13 @@ private final class StartedWorklets: @unchecked Sendable {
 
 /// The bare-rpc ids of the commands these tests name.
 private enum Command {
+    static let callMethod: UInt = 3
     static let initializeWDK: UInt = 6
     static let resetWdkWallets: UInt = 10
 }
+
+/// The description of `WDKError.timeout`.
+private let timeoutDescription = "Timeout: the worklet did not answer within the deadline of the call"
 
 /// Waits until `condition` holds. Gives up after five seconds, so that a test whose condition
 /// never holds fails on its assertions instead of hanging.
@@ -346,4 +350,131 @@ func testResetWalletsSendsCommand() async throws {
     #expect(worklets[0].requests == [
         FakeWorklet.Request(command: Command.resetWdkWallets, params: #"{"config":"{\"networks\":{}}"}"#)
     ])
+}
+
+// MARK: - Deadlines
+
+@Test("A call with a deadline throws a timeout when the worklet does not answer in time", .timeLimit(.minutes(1)))
+func testCallMethodTimesOut() async throws {
+    // Arrange: a worklet that answers nothing.
+    let worklets = StartedWorklets()
+    let wdk = WdkCore(start: { register in try await worklets.start(.silent, register: register) })
+
+    // Act
+    let callOutcome = await outcome {
+        _ = try await wdk.callMethod(methodName: "getTokenBalance", network: "ethereum", timeout: 0.05)
+    }
+
+    // Assert
+    #expect(callOutcome == timeoutDescription)
+}
+
+@Test("getAddress and getBalance give their deadline to the call", .timeLimit(.minutes(1)))
+func testConvenienceCallsTimeOut() async throws {
+    // Arrange: a worklet that answers nothing.
+    let worklets = StartedWorklets()
+    let wdk = WdkCore(start: { register in try await worklets.start(.silent, register: register) })
+
+    // Act
+    let addressOutcome = await outcome { _ = try await wdk.getAddress(network: "ethereum", timeout: 0.05) }
+    let balanceOutcome = await outcome { _ = try await wdk.getBalance(network: "ethereum", timeout: 0.05) }
+
+    // Assert
+    #expect(addressOutcome == timeoutDescription)
+    #expect(balanceOutcome == timeoutDescription)
+}
+
+@Test("A deadline that is negative or not a number times out at once", .timeLimit(.minutes(1)))
+func testNegativeTimeout() async throws {
+    // Arrange: a worklet that answers nothing.
+    let worklets = StartedWorklets()
+    let wdk = WdkCore(start: { register in try await worklets.start(.silent, register: register) })
+
+    // Act
+    let negativeOutcome = await outcome { _ = try await wdk.getAddress(network: "ethereum", timeout: -1) }
+    let notANumberOutcome = await outcome { _ = try await wdk.getAddress(network: "ethereum", timeout: .nan) }
+
+    // Assert
+    #expect(negativeOutcome == timeoutDescription)
+    #expect(notANumberOutcome == timeoutDescription)
+}
+
+@Test("After a timeout the same worklet answers the next call", .timeLimit(.minutes(1)))
+func testTimeoutKeepsWorklet() async throws {
+    // Arrange: a worklet that holds its answer to callMethod.
+    let worklets = StartedWorklets()
+    let wdk = WdkCore(start: { register in
+        try await worklets.start(holding: [Command.callMethod], register: register)
+    })
+
+    // Act: a call times out, then another call is made on the same client.
+    let timedOut = await outcome {
+        _ = try await wdk.callMethod(methodName: "ping", network: "none", timeout: 0.05)
+    }
+    try await wdk.workletStart()
+
+    // Assert
+    #expect(timedOut == timeoutDescription)
+    #expect(worklets.count == 1)
+    #expect(!worklets[0].wasStopped)
+    #expect(worklets[0].log == ["received 3", "received 1", "answered 1"])
+
+    worklets[0].release(Command.callMethod)
+}
+
+// MARK: - Cancellation
+
+@Test("Cancelling a call throws a cancellation and keeps the worklet", .timeLimit(.minutes(1)))
+func testCancelledCall() async throws {
+    // Arrange: a call that waits for an answer the worklet holds.
+    let worklets = StartedWorklets()
+    let wdk = WdkCore(start: { register in
+        try await worklets.start(holding: [Command.callMethod], register: register)
+    })
+    let call = Task { try await ping(wdk) }
+    await eventually { worklets.count == 1 && worklets[0].requests.count == 1 }
+
+    // Act: the call is cancelled, then another call is made on the same client.
+    call.cancel()
+    var thrown: Error?
+    do {
+        _ = try await call.value
+    } catch {
+        thrown = error
+    }
+    try await wdk.workletStart()
+
+    // Assert
+    #expect(thrown is CancellationError)
+    #expect(worklets.count == 1)
+    #expect(worklets[0].log == ["received 3", "received 1", "answered 1"])
+
+    worklets[0].release(Command.callMethod)
+}
+
+@Test("Cancelling a call that changes the wallet lets the next one through", .timeLimit(.minutes(1)))
+func testCancelledWalletChange() async throws {
+    // Arrange: initializeWDK waits for an answer the worklet holds.
+    let worklets = StartedWorklets()
+    let wdk = WdkCore(start: { register in
+        try await worklets.start(holding: [Command.initializeWDK], register: register)
+    })
+    let initialize = Task { try await wdk.initializeWDK(encryptionKey: "key", encryptedSeed: "seed", config: "{}") }
+    await eventually { worklets.count == 1 && worklets[0].requests.count == 1 }
+
+    // Act: initializeWDK is cancelled, then dispose is called.
+    initialize.cancel()
+    var thrown: Error?
+    do {
+        try await initialize.value
+    } catch {
+        thrown = error
+    }
+    try await wdk.dispose()
+
+    // Assert
+    #expect(thrown is CancellationError)
+    #expect(worklets[0].log == ["received 6", "received 2", "answered 2"])
+
+    worklets[0].release(Command.initializeWDK)
 }

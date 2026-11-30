@@ -53,6 +53,11 @@ public final class WdkCore: Sendable {
         }
     }
 
+    /// The seconds a read call waits for its answer unless the call says otherwise.
+    /// The calls that change the wallet have no deadline, and neither has `callMethod` unless
+    /// it is given one: a method can move funds, and in that case is safer to wait or send a cancel while checking on the indexer before resubmiting or displaying a failure for a end consumer.
+    public static let defaultReadTimeout: TimeInterval = 30
+
     /// The code reported for an error the worklet sent without one.
     private static let unknownErrorCode = "UNKNOWN"
 
@@ -92,7 +97,9 @@ public final class WdkCore: Sendable {
     /// callers race on the first call, and returns the bytes of the answer.
     /// A failed start is not kept: the callers that were waiting for it receive its error,
     /// and the next call starts a new one.
-    private func request(_ command: Command, data: Data) async throws -> Data? {
+    /// The deadline counts from the moment the request is sent: the start of the worklet has
+    /// its own.
+    private func request(_ command: Command, data: Data, timeout: TimeInterval?) async throws -> Data? {
         let starting = await worklet.current()
         let session: WdkSession
         do {
@@ -103,9 +110,16 @@ public final class WdkCore: Sendable {
         }
 
         do {
-            return try await session.rpc.request(command.rawValue, data: data)
+            // bare-rpc stops the app on a deadline that is negative or not a number. Such a
+            // deadline has already passed: it is sent as 0, and the call times out at once.
+            let deadline = timeout.map { $0 >= 0 ? $0 : 0 }
+            return try await session.rpc.request(command.rawValue, data: data, timeout: deadline)
         } catch let error as RPCRemoteError {
             throw Self.rpcError(from: error)
+        } catch RPCError.timeout {
+            // Only this request ended: bare-rpc told the worklet to stop handling it, and the
+            // worklet keeps running.
+            throw WDKError.timeout
         } catch let error as CancellationError {
             throw error
         } catch {
@@ -120,8 +134,8 @@ public final class WdkCore: Sendable {
     /// Sends a request that changes the wallet, once the answers of the ones made before it
     /// on this instance have arrived. Two of them sent at the same time would be handled by
     /// the worklet at the same time, with a wallet in a state nobody knows.
-    private func requestInOrder(_ command: Command, data: Data) async throws -> Data? {
-        let queued = await worklet.queue { try await self.request(command, data: data) }
+    private func requestInOrder(_ command: Command, data: Data, timeout: TimeInterval?) async throws -> Data? {
+        let queued = await worklet.queue { try await self.request(command, data: data, timeout: timeout) }
 
         return try await withTaskCancellationHandler {
             try await queued.value
@@ -132,12 +146,17 @@ public final class WdkCore: Sendable {
 
     /// Send a command to the worklet and await its response.
     /// Multiple concurrent calls are supported -- each gets its own response.
-    private func call(_ command: Command, params: [String: Any]) async throws -> [String: Any] {
+    /// - Parameter timeout: The seconds to wait for the response. `nil` waits without a deadline.
+    private func call(
+        _ command: Command,
+        params: [String: Any],
+        timeout: TimeInterval? = nil
+    ) async throws -> [String: Any] {
         let requestData = try JSONSerialization.data(withJSONObject: params, options: [])
 
         let responseData = command.changesWallet
-            ? try await requestInOrder(command, data: requestData)
-            : try await request(command, data: requestData)
+            ? try await requestInOrder(command, data: requestData, timeout: timeout)
+            : try await request(command, data: requestData, timeout: timeout)
 
         guard let responseData,
               let result = try? JSONSerialization.jsonObject(with: responseData, options: []) as? [String: Any] else {
@@ -152,8 +171,9 @@ public final class WdkCore: Sendable {
     /// Start the worklet
     /// Note: This is called automatically on first use, but can be called explicitly
     /// to ensure the worklet is initialized before other operations.
+    /// - Throws: `WDKError.timeout` if the worklet does not answer within `defaultReadTimeout`
     public func workletStart() async throws {
-        _ = try await call(.workletStart, params: [:])
+        _ = try await call(.workletStart, params: [:], timeout: Self.defaultReadTimeout)
     }
 
     /// Stop the worklet and wait for it to end.
@@ -169,10 +189,11 @@ public final class WdkCore: Sendable {
     /// Generate entropy and encrypt it (for new wallet creation)
     /// - Parameter wordCount: Number of words for mnemonic (12 or 24)
     /// - Returns: Encrypted entropy result
+    /// - Throws: `WDKError.timeout` if the worklet does not answer within `defaultReadTimeout`
     public func generateEntropyAndEncrypt(wordCount: Int) async throws -> EntropyResult {
         let result = try await call(.generateEntropyAndEncrypt, params: [
             "wordCount": wordCount
-        ])
+        ], timeout: Self.defaultReadTimeout)
 
         guard let encryptionKey = result["encryptionKey"] as? String,
               let encryptedSeedBuffer = result["encryptedSeedBuffer"] as? String,
@@ -192,11 +213,12 @@ public final class WdkCore: Sendable {
     ///   - encryptedEntropy: Base64-encoded encrypted entropy
     ///   - encryptionKey: Base64-encoded encryption key
     /// - Returns: Mnemonic phrase
+    /// - Throws: `WDKError.timeout` if the worklet does not answer within `defaultReadTimeout`
     public func getMnemonicFromEntropy(encryptedEntropy: String, encryptionKey: String) async throws -> String {
         let result = try await call(.getMnemonicFromEntropy, params: [
             "encryptedEntropy": encryptedEntropy,
             "encryptionKey": encryptionKey
-        ])
+        ], timeout: Self.defaultReadTimeout)
 
         guard let mnemonic = result["mnemonic"] as? String else {
             throw WDKError.invalidResponse("Invalid getMnemonicFromEntropy response")
@@ -208,10 +230,11 @@ public final class WdkCore: Sendable {
     /// Convert mnemonic phrase to encrypted seed and entropy
     /// - Parameter mnemonic: BIP39 mnemonic phrase
     /// - Returns: Encrypted seed and entropy
+    /// - Throws: `WDKError.timeout` if the worklet does not answer within `defaultReadTimeout`
     public func getSeedAndEntropyFromMnemonic(mnemonic: String) async throws -> SeedAndEntropyResult {
         let result = try await call(.getSeedAndEntropyFromMnemonic, params: [
             "mnemonic": mnemonic
-        ])
+        ], timeout: Self.defaultReadTimeout)
 
         guard let encryptionKey = result["encryptionKey"] as? String,
               let encryptedSeedBuffer = result["encryptedSeedBuffer"] as? String,
@@ -246,14 +269,21 @@ public final class WdkCore: Sendable {
     ///   - accountIndex: Account index (default: 0)
     ///   - args: Optional arguments as JSON string
     ///   - options: Optional options as JSON string
+    ///   - timeout: The seconds to wait for the answer. `nil` waits without a deadline, which
+    ///     is the default because the method can be one that moves funds. A negative value
+    ///     counts as 0: the call times out at once.
     /// - Returns: Result as Any (can be String, Number, Array, Dictionary, etc.), parsed from
     ///   the JSON the worklet answers with
+    /// - Throws: `WDKError.timeout` if the worklet does not answer within `timeout`. The
+    ///   worklet is told to stop handling the call, but a method that already started may
+    ///   still finish: after a send that timed out, check the account before sending again.
     public func callMethod(
         methodName: String,
         network: String,
         accountIndex: Int = 0,
         args: String? = nil,
-        options: String? = nil
+        options: String? = nil,
+        timeout: TimeInterval? = nil
     ) async throws -> Any {
         var params: [String: Any] = [
             "methodName": methodName,
@@ -269,7 +299,7 @@ public final class WdkCore: Sendable {
             params["options"] = options
         }
 
-        let result = try await call(.callMethod, params: params)
+        let result = try await call(.callMethod, params: params, timeout: timeout)
 
         // The worklet sends the result of the method as JSON text.
         guard let resultJSON = result["result"] as? String,
@@ -342,12 +372,20 @@ public final class WdkCore: Sendable {
     /// - Parameters:
     ///   - network: Network name
     ///   - accountIndex: Account index
+    ///   - timeout: The seconds to wait for the answer. `nil` waits without a deadline. A
+    ///     negative value counts as 0: the call times out at once.
     /// - Returns: Account address
-    public func getAddress(network: String, accountIndex: Int = 0) async throws -> String {
+    /// - Throws: `WDKError.timeout` if the worklet does not answer within `timeout`
+    public func getAddress(
+        network: String,
+        accountIndex: Int = 0,
+        timeout: TimeInterval? = WdkCore.defaultReadTimeout
+    ) async throws -> String {
         let result = try await callMethod(
             methodName: "getAddress",
             network: network,
-            accountIndex: accountIndex
+            accountIndex: accountIndex,
+            timeout: timeout
         )
 
         guard let address = result as? String else {
@@ -361,12 +399,20 @@ public final class WdkCore: Sendable {
     /// - Parameters:
     ///   - network: Network name
     ///   - accountIndex: Account index
+    ///   - timeout: The seconds to wait for the answer. `nil` waits without a deadline. A
+    ///     negative value counts as 0: the call times out at once.
     /// - Returns: Balance as string
-    public func getBalance(network: String, accountIndex: Int = 0) async throws -> String {
+    /// - Throws: `WDKError.timeout` if the worklet does not answer within `timeout`
+    public func getBalance(
+        network: String,
+        accountIndex: Int = 0,
+        timeout: TimeInterval? = WdkCore.defaultReadTimeout
+    ) async throws -> String {
         let result = try await callMethod(
             methodName: "getBalance",
             network: network,
-            accountIndex: accountIndex
+            accountIndex: accountIndex,
+            timeout: timeout
         )
 
         guard let balance = result as? String else {

@@ -483,6 +483,29 @@ struct WDKOperationTests {
         // Assert
         #expect(code == "WDK_MANAGER_INIT")
     }
+
+    @Test("A call that times out throws a timeout; the worklet keeps running with its wallet")
+    func testTimeout() async throws {
+        // Arrange: an initialized wallet.
+        let wdk = WDKOperationTests.wdk
+        try await initializeKnownWallet(wdk)
+
+        // Act: a call whose deadline has passed before the worklet can answer, then a call
+        // with the default deadline.
+        var thrown: Error?
+        do {
+            _ = try await wdk.getAddress(network: "ethereum", timeout: 0)
+        } catch {
+            thrown = error
+        }
+        let address = try await wdk.getAddress(network: "ethereum")
+
+        // Assert
+        #expect(thrown?.localizedDescription == "Timeout: the worklet did not answer within the deadline of the call")
+        #expect(address == knownAddress)
+
+        try await wdk.dispose()
+    }
 }
 
 /// A mnemonic whose first Ethereum address is `knownAddress`.

@@ -19,6 +19,8 @@ public enum WDKError: Error {
     case rpcError(code: String, message: String)
     case invalidResponse(String)
     case bundleNotFound(String)
+    /// The worklet did not answer within the deadline of the call. The worklet keeps running.
+    case timeout
 }
 
 extension WDKError: LocalizedError {
@@ -32,6 +34,8 @@ extension WDKError: LocalizedError {
             return "Invalid Response: \(message)"
         case .bundleNotFound(let message):
             return "Bundle Not Found: \(message)"
+        case .timeout:
+            return "Timeout: the worklet did not answer within the deadline of the call"
         }
     }
 }
