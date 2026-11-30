@@ -280,7 +280,7 @@ struct WDKOperationTests {
         do {
             _ = try await WDKOperationTests.wdk.generateEntropyAndEncrypt(wordCount: 15)
             Issue.record("Should have thrown an error for invalid word count")
-        } catch WDKError.rpcError {
+        } catch WDKError.worklet {
             // Expected
         } catch {
             Issue.record("Unexpected error type: \(error)")
@@ -292,7 +292,7 @@ struct WDKOperationTests {
         do {
             _ = try await WDKOperationTests.wdk.getSeedAndEntropyFromMnemonic(mnemonic: "invalid mnemonic phrase")
             Issue.record("Should have thrown an error for invalid mnemonic")
-        } catch WDKError.rpcError {
+        } catch WDKError.worklet {
             // Expected
         } catch {
             Issue.record("Unexpected error type: \(error)")
@@ -484,6 +484,25 @@ struct WDKOperationTests {
         #expect(code == "WDK_MANAGER_INIT")
     }
 
+    @Test("callModule on a bundle without a module throws the error of the worklet, with its code, name and message")
+    func testCallModuleWithoutModule() async throws {
+        // Arrange: the bundle of these tests, which has no module.
+        let wdk = WDKOperationTests.wdk
+
+        // Act
+        var thrown: WDKError?
+        do {
+            _ = try await wdk.callModule(methodName: "list", module: "addressBook")
+        } catch {
+            thrown = error as? WDKError
+        }
+
+        // Assert
+        #expect(thrown == .worklet(WDKError.WorkletFailure(
+            code: .badRequest, name: "Error", message: "No modules are bundled in this worklet"
+        )))
+    }
+
     @Test("A call that times out throws a timeout; the worklet keeps running with its wallet")
     func testTimeout() async throws {
         // Arrange: an initialized wallet.
@@ -520,14 +539,14 @@ private let ethereumConfig = """
 }
 """
 
-/// Returns the code of the `WDKError.rpcError` that `call` throws, or a note that it threw
+/// Returns the code of the `WDKError.worklet` that `call` throws, or a note that it threw
 /// something else or nothing.
 private func errorCode(of call: () async throws -> Void) async -> String {
     do {
         try await call()
         return "no error"
-    } catch WDKError.rpcError(let code, _) {
-        return code
+    } catch WDKError.worklet(let failure) {
+        return failure.code.rawValue
     } catch {
         return "another error: \(error)"
     }

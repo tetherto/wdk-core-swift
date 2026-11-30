@@ -51,7 +51,14 @@ private enum Command {
     static let callMethod: UInt = 3
     static let initializeWDK: UInt = 6
     static let resetWdkWallets: UInt = 10
+    static let callModule: UInt = 11
+    static let moduleEvent: UInt = 12
 }
+
+/// The stop of a fake worklet that crashed with the exit code 1.
+private let workerExited = WDKError.WorkletStop(
+    code: "WORKER_EXITED", message: "Worker exited with code 1", exitCode: 1
+)
 
 /// The description of `WDKError.timeout`.
 private let timeoutDescription = "Timeout: the worklet did not answer within the deadline of the call"
@@ -84,6 +91,16 @@ private func outcome(of call: @escaping @Sendable () async throws -> Void) async
     return await outcomes.first { _ in true }
 }
 
+/// Returns the `WDKError` that `call` throws, or `nil` if it throws another error or none.
+private func wdkError(of call: @Sendable () async throws -> Void) async -> WDKError? {
+    do {
+        try await call()
+        return nil
+    } catch {
+        return error as? WDKError
+    }
+}
+
 /// Makes a `callMethod` call and returns its answer as a string.
 private func ping(_ wdk: WdkCore) async throws -> String? {
     try await wdk.callMethod(methodName: "ping", network: "none") as? String
@@ -91,21 +108,16 @@ private func ping(_ wdk: WdkCore) async throws -> String? {
 
 // MARK: - Start
 
-@Test("A start that fails throws its error to the call", .timeLimit(.minutes(1)))
+@Test("A start that fails throws its error to the call, as a worklet that is not running", .timeLimit(.minutes(1)))
 func testStartFailureIsThrown() async {
     // Arrange: a client whose worklet cannot start.
     let wdk = WdkCore(start: { _ in throw StartFailure(attempt: 1) })
 
     // Act
-    var thrown: Error?
-    do {
-        _ = try await wdk.generateEntropyAndEncrypt(wordCount: 12)
-    } catch {
-        thrown = error
-    }
+    let thrown = await wdkError { _ = try await wdk.generateEntropyAndEncrypt(wordCount: 12) }
 
     // Assert
-    #expect(thrown as? StartFailure == StartFailure(attempt: 1))
+    #expect(thrown == .workletStopped(WDKError.WorkletStop(code: nil, message: "StartFailure(attempt: 1)")))
 }
 
 @Test("The start is retried after it failed", .timeLimit(.minutes(1)))
@@ -121,16 +133,11 @@ func testStartRetriedAfterFailure() async throws {
     })
 
     // Act: the first call fails, then the same client is used again.
-    var firstError: Error?
-    do {
-        try await wdk.workletStart()
-    } catch {
-        firstError = error
-    }
+    let firstError = await wdkError { try await wdk.workletStart() }
     let reply = try await ping(wdk)
 
     // Assert
-    #expect(firstError as? StartFailure == StartFailure(attempt: 1))
+    #expect(firstError == .workletStopped(WDKError.WorkletStop(code: nil, message: "StartFailure(attempt: 1)")))
     #expect(reply == "pong")
     #expect(worklets.attempts == 2)
 }
@@ -203,14 +210,15 @@ func testCrashWithCallInFlight() async throws {
     })
 
     // Act: the worklet crashes while a call waits for its answer.
-    async let pending = outcome { try await wdk.workletStart() }
+    async let pending = wdkError { try await wdk.workletStart() }
     await eventually { worklets.count == 1 && worklets[0].requests.count == 1 }
     worklets[0].crash(exitCode: 1)
-    let firstOutcome = await pending
+    let firstError = await pending
     let reply = try await ping(wdk)
 
     // Assert
-    #expect(firstOutcome == "IPC Error: Worker exited with code 1")
+    #expect(firstError == .workletStopped(workerExited))
+    #expect(firstError?.localizedDescription == "IPC Error: Worker exited with code 1")
     #expect(reply == "pong")
     #expect(worklets.count == 2)
 }
@@ -350,6 +358,156 @@ func testResetWalletsSendsCommand() async throws {
     #expect(worklets[0].requests == [
         FakeWorklet.Request(command: Command.resetWdkWallets, params: #"{"config":"{\"networks\":{}}"}"#)
     ])
+}
+
+@Test("When the worklet stops, the wallet changes that wait for their turn throw and reach no new worklet", .timeLimit(.minutes(1)))
+func testQueuedWalletChangesFailWithWorklet() async throws {
+    // Arrange: a worklet that holds its answer to initializeWDK, and a dispose that waits
+    // behind it.
+    let worklets = StartedWorklets()
+    let wdk = WdkCore(start: { register in
+        try await worklets.start(holding: [Command.initializeWDK], register: register)
+    })
+    async let initialize = wdkError {
+        try await wdk.initializeWDK(encryptionKey: "key", encryptedSeed: "seed", config: "{}")
+    }
+    await eventually { worklets.count == 1 && worklets[0].requests.count == 1 }
+    async let dispose = wdkError { try await wdk.dispose() }
+    // Long enough for dispose to be queued.
+    try await Task.sleep(for: .milliseconds(200))
+
+    // Act
+    worklets[0].crash(exitCode: 1)
+    let initializeError = await initialize
+    let disposeError = await dispose
+
+    // Assert
+    #expect(initializeError == .workletStopped(workerExited))
+    #expect(disposeError == .workletStopped(workerExited))
+    #expect(worklets.count == 1)
+    #expect(worklets[0].log == ["received 6"])
+}
+
+// MARK: - Errors of the worklet
+
+@Test("An error of the worklet carries its code, name, message and details", .timeLimit(.minutes(1)))
+func testWorkletErrorIsStructured() async throws {
+    // Arrange: a worklet that rejects every request with the structured error of a wallet.
+    let rejection = #"{"code":"WALLET_ERROR","name":"TransactionError","message":"No unspent outputs available.","details":{"reason":"INSUFFICIENT_BALANCE","status":402,"retryable":false}}"#
+    let worklets = StartedWorklets()
+    let wdk = WdkCore(start: { register in
+        try await worklets.start(.rejects(message: rejection, code: "WALLET_ERROR"), register: register)
+    })
+
+    // Act
+    let thrown = await wdkError { _ = try await ping(wdk) }
+    var reason: String?
+    if case .worklet(let failure)? = thrown {
+        reason = failure.reason
+    }
+
+    // Assert
+    #expect(thrown == .worklet(WDKError.WorkletFailure(
+        code: .walletError,
+        name: "TransactionError",
+        message: "No unspent outputs available.",
+        details: ["reason": .string("INSUFFICIENT_BALANCE"), "status": .number(402), "retryable": .bool(false)]
+    )))
+    #expect(reason == "INSUFFICIENT_BALANCE")
+}
+
+@Test("A rejection without the structured error keeps the code and the text of the RPC layer", .timeLimit(.minutes(1)))
+func testWorkletErrorWithoutStructure() async throws {
+    // Arrange: a worklet that rejects every request as bare-rpc rejects an unknown command.
+    let worklets = StartedWorklets()
+    let wdk = WdkCore(start: { register in
+        try await worklets.start(.rejects(message: "Unknown command", code: "UNKNOWN_COMMAND"), register: register)
+    })
+
+    // Act
+    let thrown = await wdkError { _ = try await ping(wdk) }
+
+    // Assert
+    #expect(thrown == .worklet(WDKError.WorkletFailure(
+        code: WDKError.Code(rawValue: "UNKNOWN_COMMAND"), name: "Error", message: "Unknown command"
+    )))
+    #expect(thrown?.localizedDescription == "RPC Error [UNKNOWN_COMMAND]: Unknown command")
+}
+
+// MARK: - Modules
+
+@Test("callModule sends the module, the method and the arguments, and returns the parsed result", .timeLimit(.minutes(1)))
+func testCallModuleSendsCommand() async throws {
+    // Arrange
+    let worklets = StartedWorklets()
+    let wdk = WdkCore(start: { register in try await worklets.start(register: register) })
+
+    // Act
+    let result = try await wdk.callModule(methodName: "list", module: "addressBook", args: "[1]") as? String
+    let request = worklets[0].requests[0]
+    let params = try JSONDecoder().decode([String: String].self, from: Data(request.params.utf8))
+
+    // Assert
+    #expect(result == "pong")
+    #expect(request.command == Command.callModule)
+    #expect(params == ["module": "addressBook", "method": "list", "args": "[1]"])
+}
+
+@Test("moduleEvents delivers the events of the modules, to each stream those of its module", .timeLimit(.minutes(1)))
+func testModuleEvents() async throws {
+    // Arrange: a running worklet, a stream of every module and a stream of one module.
+    let worklets = StartedWorklets()
+    let wdk = WdkCore(start: { register in try await worklets.start(register: register) })
+    try await wdk.workletStart()
+    var allEvents = await wdk.moduleEvents().makeAsyncIterator()
+    var chatEvents = await wdk.moduleEvents(module: "chat").makeAsyncIterator()
+
+    // Act: the worklet sends an event of each of two modules.
+    await worklets[0].send(
+        event: Command.moduleEvent, #"{"module":"addressBook","event":"update","payload":"{\"count\":1}"}"#
+    )
+    let first = await allEvents.next()
+    await worklets[0].send(event: Command.moduleEvent, #"{"module":"chat","event":"message","payload":"null"}"#)
+    let second = await allEvents.next()
+    let chat = await chatEvents.next()
+
+    // Assert
+    #expect(first == WdkModuleEvent(module: "addressBook", event: "update", payload: #"{"count":1}"#))
+    #expect(second == WdkModuleEvent(module: "chat", event: "message", payload: "null"))
+    #expect(chat == WdkModuleEvent(module: "chat", event: "message", payload: "null"))
+}
+
+@Test("A stream of moduleEvents also receives the events of the worklet that replaced the first", .timeLimit(.minutes(1)))
+func testModuleEventsAfterRestart() async throws {
+    // Arrange: a stream made while the first worklet ran, and a second worklet.
+    let worklets = StartedWorklets()
+    let wdk = WdkCore(start: { register in try await worklets.start(register: register) })
+    try await wdk.workletStart()
+    var events = await wdk.moduleEvents().makeAsyncIterator()
+    await wdk.shutdown()
+    try await wdk.workletStart()
+
+    // Act
+    await worklets[1].send(event: Command.moduleEvent, #"{"module":"chat","event":"message","payload":"null"}"#)
+    let received = await events.next()
+
+    // Assert
+    #expect(received == WdkModuleEvent(module: "chat", event: "message", payload: "null"))
+}
+
+@Test("Releasing the client ends its streams of moduleEvents", .timeLimit(.minutes(1)))
+func testReleasedClientEndsModuleEvents() async throws {
+    // Arrange: a client held by one reference, and a stream of its events.
+    let worklets = StartedWorklets()
+    var wdk: WdkCore? = WdkCore(start: { register in try await worklets.start(register: register) })
+    var events = await wdk?.moduleEvents().makeAsyncIterator()
+
+    // Act
+    wdk = nil
+    let next = await events?.next()
+
+    // Assert
+    #expect(next == nil)
 }
 
 // MARK: - Deadlines

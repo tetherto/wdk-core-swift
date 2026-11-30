@@ -22,12 +22,16 @@ actor CurrentWorklet {
     typealias Starting = Task<WdkSession, Error>
 
     private let start: WdkWorkletStart
+    private let register: @Sendable (CommandRouter) -> Void
     private var starting: Starting?
     private var lastWalletChange: Task<Void, Never>?
 
-    /// - Parameter start: Starts a worklet and returns its session. It runs once per worklet.
-    init(start: @escaping WdkWorkletStart) {
+    /// - Parameters:
+    ///   - start: Starts a worklet and returns its session. It runs once per worklet.
+    ///   - register: Registers the handlers of the core on the router of each session.
+    init(start: @escaping WdkWorkletStart, register: @escaping @Sendable (CommandRouter) -> Void) {
         self.start = start
+        self.register = register
     }
 
     /// Returns the worklet in use, starting one if there is none.
@@ -35,8 +39,7 @@ actor CurrentWorklet {
     func current() -> Starting {
         if let starting { return starting }
 
-        // The core registers no handler yet: the worklet sends it nothing but answers.
-        let starting = Starting { [start] in try await start { _ in } }
+        let starting = Starting { [start, register] in try await start(register) }
         self.starting = starting
 
         // When its session ends, because the worklet died or sent what is not a valid message,
@@ -69,11 +72,15 @@ actor CurrentWorklet {
 
     /// Runs `change` once the wallet changes queued before it have ended, whether they
     /// succeeded or not.
-    func queue(_ change: @escaping @Sendable () async throws -> Data?) -> Task<Data?, Error> {
+    /// `change` gets the worklet in use now, not the one in use when its turn comes: if that
+    /// worklet stops while the change waits, the change fails with the stop instead of
+    /// reaching a new worklet, which has no wallet.
+    func queue(_ change: @escaping @Sendable (Starting) async throws -> Data?) -> Task<Data?, Error> {
+        let worklet = current()
         let earlier = lastWalletChange
         let queued = Task {
             await earlier?.value
-            return try await change()
+            return try await change(worklet)
         }
         lastWalletChange = Task { _ = try? await queued.value }
         return queued

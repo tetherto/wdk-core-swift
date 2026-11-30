@@ -21,9 +21,9 @@ import BareRPC
 /// Supports concurrent calls: bare-rpc matches each answer to its request.
 /// The worklet starts with the first call made on the instance. If it cannot start, that
 /// call throws and the next call tries again.
-/// If the worklet dies or its session fails, the calls in flight throw the error that ended
-/// it and the next call starts a new worklet. A new worklet has no wallet: call
-/// `initializeWDK` again.
+/// If the worklet dies or its session fails, the calls in flight and the wallet changes that
+/// wait for their turn throw `WDKError.workletStopped`, and the next call starts a new
+/// worklet. A new worklet has no wallet: call `initializeWDK` again.
 /// An instance can be used from any task. Releasing the last reference to it stops its
 /// worklet.
 public final class WdkCore: Sendable {
@@ -39,6 +39,9 @@ public final class WdkCore: Sendable {
         case registerWallet = 8
         case registerProtocol = 9
         case resetWdkWallets = 10
+        case callModule = 11
+        /// Sent by the worklet, as an event.
+        case moduleEvent = 12
 
         /// Whether the command changes the wallet the worklet holds. Such commands are sent
         /// one after another; the others are sent as they come.
@@ -47,7 +50,7 @@ public final class WdkCore: Sendable {
             case .initializeWDK, .registerWallet, .registerProtocol, .resetWdkWallets, .dispose:
                 return true
             case .workletStart, .callMethod, .generateEntropyAndEncrypt, .getMnemonicFromEntropy,
-                 .getSeedAndEntropyFromMnemonic:
+                 .getSeedAndEntropyFromMnemonic, .callModule, .moduleEvent:
                 return false
             }
         }
@@ -58,55 +61,60 @@ public final class WdkCore: Sendable {
     /// it is given one: a method can move funds, and in that case is safer to wait or send a cancel while checking on the indexer before resubmiting or displaying a failure for a end consumer.
     public static let defaultReadTimeout: TimeInterval = 30
 
-    /// The code reported for an error the worklet sent without one.
-    private static let unknownErrorCode = "UNKNOWN"
+    /// The number of events a stream of `moduleEvents` keeps while nobody reads it.
+    public static let moduleEventBufferSize = 256
 
     private let worklet: CurrentWorklet
+    private let listeners = ModuleEventListeners()
 
     /// Creates a core that gets its worklet from `start`.
     ///
     /// The worklet is started by the first call made on the instance. If `start` throws,
-    /// that call throws the same error and the next call runs `start` again.
+    /// that call throws `WDKError.workletStopped` and the next call runs `start` again.
     /// - Parameter start: Starts a worklet and returns its session. It runs once per worklet:
     ///   on the first call, and again on the first call after a worklet stopped.
     public init(start: @escaping WdkWorkletStart) {
-        worklet = CurrentWorklet(start: start)
+        worklet = CurrentWorklet(start: start) { [listeners] router in
+            router.on(event: Command.moduleEvent.rawValue) { event in
+                // An event the core cannot read is dropped: an error thrown here would end
+                // the session.
+                guard let data = event.data,
+                      let moduleEvent = try? JSONDecoder().decode(WdkModuleEvent.self, from: data) else {
+                    return
+                }
+                await listeners.send(moduleEvent)
+            }
+        }
     }
 
     deinit {
-        // Nothing else stops the worklet of a core that is released.
-        Task { [worklet] in await worklet.stop() }
+        // Nothing else stops the worklet of a core that is released, or ends its streams.
+        Task { [worklet, listeners] in
+            await listeners.finish()
+            _ = await worklet.stop()
+        }
     }
 
     // MARK: - Core RPC Call
 
-    /// Converts the error the worklet rejected a request with. Its message is the JSON of a
-    /// structured error, which carries the code and the message of what was thrown.
-    private static func rpcError(from error: RPCRemoteError) -> WDKError {
-        let structured = error.message.data(using: .utf8)
-            .flatMap { try? JSONSerialization.jsonObject(with: $0, options: []) as? [String: Any] }
-        let code = structured?["code"] as? String ?? error.code
-
-        return .rpcError(
-            code: code.isEmpty ? unknownErrorCode : code,
-            message: structured?["message"] as? String ?? error.message
-        )
-    }
-
-    /// Sends a request to the worklet, starting the worklet exactly once even when multiple
-    /// callers race on the first call, and returns the bytes of the answer.
+    /// Sends a request to `starting`, the worklet the call was made on, and returns the bytes
+    /// of the answer.
     /// A failed start is not kept: the callers that were waiting for it receive its error,
     /// and the next call starts a new one.
     /// The deadline counts from the moment the request is sent: the start of the worklet has
     /// its own.
-    private func request(_ command: Command, data: Data, timeout: TimeInterval?) async throws -> Data? {
-        let starting = await worklet.current()
+    private func request(
+        _ command: Command,
+        data: Data,
+        timeout: TimeInterval?,
+        on starting: CurrentWorklet.Starting
+    ) async throws -> Data? {
         let session: WdkSession
         do {
             session = try await starting.value
         } catch {
             await worklet.forget(starting)
-            throw error
+            throw WDKError.workletStopped(WDKError.WorkletStop(error))
         }
 
         do {
@@ -115,7 +123,7 @@ public final class WdkCore: Sendable {
             let deadline = timeout.map { $0 >= 0 ? $0 : 0 }
             return try await session.rpc.request(command.rawValue, data: data, timeout: deadline)
         } catch let error as RPCRemoteError {
-            throw Self.rpcError(from: error)
+            throw WDKError.worklet(WDKError.WorkletFailure(error))
         } catch RPCError.timeout {
             // Only this request ended: bare-rpc told the worklet to stop handling it, and the
             // worklet keeps running.
@@ -127,15 +135,19 @@ public final class WdkCore: Sendable {
             // here too, not only when the end of its session is noticed, so that the call
             // made right after this one already gets a new worklet.
             await worklet.forget(starting)
-            throw WDKError.ipcError(String(describing: error))
+            throw WDKError.workletStopped(WDKError.WorkletStop(error))
         }
     }
 
     /// Sends a request that changes the wallet, once the answers of the ones made before it
     /// on this instance have arrived. Two of them sent at the same time would be handled by
     /// the worklet at the same time, with a wallet in a state nobody knows.
+    /// If the worklet stops while the request waits for its turn, it throws
+    /// `WDKError.workletStopped` and is not sent to a new worklet.
     private func requestInOrder(_ command: Command, data: Data, timeout: TimeInterval?) async throws -> Data? {
-        let queued = await worklet.queue { try await self.request(command, data: data, timeout: timeout) }
+        let queued = await worklet.queue { starting in
+            try await self.request(command, data: data, timeout: timeout, on: starting)
+        }
 
         return try await withTaskCancellationHandler {
             try await queued.value
@@ -156,11 +168,23 @@ public final class WdkCore: Sendable {
 
         let responseData = command.changesWallet
             ? try await requestInOrder(command, data: requestData, timeout: timeout)
-            : try await request(command, data: requestData, timeout: timeout)
+            : try await request(command, data: requestData, timeout: timeout, on: await worklet.current())
 
         guard let responseData,
               let result = try? JSONSerialization.jsonObject(with: responseData, options: []) as? [String: Any] else {
             throw WDKError.invalidResponse("Missing result in response")
+        }
+
+        return result
+    }
+
+    /// Reads the result of a method, which the worklet sends as JSON text.
+    private static func methodResult(in response: [String: Any], of call: String) throws -> Any {
+        guard let resultJSON = response["result"] as? String,
+              let result = try? JSONSerialization.jsonObject(
+                with: Data(resultJSON.utf8), options: [.fragmentsAllowed]
+              ) else {
+            throw WDKError.invalidResponse("Invalid \(call) response")
         }
 
         return result
@@ -301,15 +325,52 @@ public final class WdkCore: Sendable {
 
         let result = try await call(.callMethod, params: params, timeout: timeout)
 
-        // The worklet sends the result of the method as JSON text.
-        guard let resultJSON = result["result"] as? String,
-              let methodResult = try? JSONSerialization.jsonObject(
-                with: Data(resultJSON.utf8), options: [.fragmentsAllowed]
-              ) else {
-            throw WDKError.invalidResponse("Invalid callMethod response")
+        return try Self.methodResult(in: result, of: "callMethod")
+    }
+
+    // MARK: - Modules
+
+    /// Call a method of a module hosted in the worklet
+    /// - Parameters:
+    ///   - methodName: The method of the module
+    ///   - module: The module name of the config (e.g., "addressBook")
+    ///   - args: Optional arguments as a JSON array string. A value that is not an array is
+    ///     passed as the only argument.
+    ///   - timeout: The seconds to wait for the answer. `nil` waits without a deadline. A
+    ///     negative value counts as 0: the call times out at once.
+    /// - Returns: Result as parsed JSON. Binary values arrive as hex strings.
+    /// - Throws: `WDKError.worklet` with the code `badRequest` if the module is not bundled or
+    ///   not initialized or has no such method, `methodNotAllowed` for a method outside the
+    ///   allowed list, `wdkManagerInit` if the module failed to start, `moduleError` if the
+    ///   method throws. `WDKError.timeout` if the worklet does not answer within `timeout`.
+    public func callModule(
+        methodName: String,
+        module: String,
+        args: String? = nil,
+        timeout: TimeInterval? = nil
+    ) async throws -> Any {
+        var params: [String: Any] = [
+            "module": module,
+            "method": methodName
+        ]
+
+        if let args = args {
+            params["args"] = args
         }
 
-        return methodResult
+        let result = try await call(.callModule, params: params, timeout: timeout)
+
+        return try Self.methodResult(in: result, of: "callModule")
+    }
+
+    /// The events the modules send.
+    ///
+    /// Every call returns a new stream. A stream receives the events sent while it exists,
+    /// also after the worklet was replaced. It ends when the instance is released. A stream
+    /// that is not read keeps its newest `moduleEventBufferSize` events and drops older ones.
+    /// - Parameter module: The module to listen to. With `nil`, every module.
+    public func moduleEvents(module: String? = nil) async -> AsyncStream<WdkModuleEvent> {
+        await listeners.stream(of: module)
     }
 
     /// Register additional wallet(s) to an already initialized WDK instance
@@ -343,9 +404,9 @@ public final class WdkCore: Sendable {
     /// on an already initialized WDK instance. The seed, the other wallets and the modules
     /// are kept.
     /// - Parameter config: WDK configuration JSON string, holding only the networks to reset
-    /// - Throws: `WDKError.rpcError` with the code `WDK_MANAGER_INIT` if the WDK is not
-    ///   initialized or the bundle has no wallet for a network, `BAD_REQUEST` if the config
-    ///   is not valid or names no network, `WALLET_ERROR` if a wallet throws.
+    /// - Throws: `WDKError.worklet` with the code `wdkManagerInit` if the WDK is not
+    ///   initialized or the bundle has no wallet for a network, `badRequest` if the config
+    ///   is not valid or names no network, `walletError` if a wallet throws.
     public func resetWallets(config: String) async throws {
         _ = try await call(.resetWdkWallets, params: [
             "config": config

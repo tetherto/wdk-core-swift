@@ -29,10 +29,13 @@ private struct HostEnd: BareStowHost.Transport {
 final class FakeWorklet: @unchecked Sendable {
     /// What the fake does with the requests it receives.
     enum Behaviour {
-        /// Answers every request: `callMethod` with `pongReply`, the others with `{}`.
+        /// Answers every request: `callMethod` and `callModule` with `pongReply`, the others
+        /// with `{}`.
         case answers
         /// Answers no request.
         case silent
+        /// Rejects every request with this message and code.
+        case rejects(message: String, code: String)
         /// Answers every request with a frame of length zero, which is not a valid bare-rpc
         /// frame and ends the session.
         case sendsMalformedFrames
@@ -44,14 +47,15 @@ final class FakeWorklet: @unchecked Sendable {
         let params: String
     }
 
-    /// The answer of the fake to `callMethod`: the JSON text of the string "pong".
+    /// The answer of the fake to `callMethod` and `callModule`: the JSON text of the string
+    /// "pong".
     static let pongReply = Data(#"{"result":"\"pong\""}"#.utf8)
 
     /// The exit code the fake reports when it is asked to stop.
     static let exitCodeWhenStopped: Int32 = 0
 
-    /// The bare-rpc id of the `callMethod` command of the worklet.
-    private static let callMethodCommand: UInt = 3
+    /// The bare-rpc ids of the `callMethod` and `callModule` commands of the worklet.
+    private static let commandsWithResult: Set<UInt> = [3, 11]
 
     /// A frame of length zero, which is not a valid bare-rpc frame.
     private static let zeroLengthFrame = Data([0, 0, 0, 0])
@@ -61,6 +65,8 @@ final class FakeWorklet: @unchecked Sendable {
 
     private let toHost: AsyncStream<Data>.Continuation
     private let behaviour: Behaviour
+    /// The bare-rpc session of the worklet. Set once, by the initializer.
+    private var workletRPC: RPC?
 
     private let lock = NSLock()
     private var receivedRequests: [Request] = []
@@ -99,7 +105,7 @@ final class FakeWorklet: @unchecked Sendable {
         // The bare-rpc session of the worklet, fed with the user frames the host writes. It
         // keeps itself alive while its transport is open.
         let (requests, toRPC) = AsyncStream<Data>.makeStream()
-        _ = RPC(
+        workletRPC = RPC(
             AnyTransport(requests, write: { toHost.yield(Frame.encode(Frame.user, $0)) }),
             onRequest: { [weak self] request in try await self?.answer(request) }
         )
@@ -157,6 +163,11 @@ final class FakeWorklet: @unchecked Sendable {
         for answer in waiting { answer.resume() }
     }
 
+    /// Sends an event to the host, as the worklet does with the events of its modules.
+    func send(event command: UInt, _ json: String) async {
+        await workletRPC?.event(command, data: Data(json.utf8))
+    }
+
     /// Ends the fake as a worklet that crashed: its pipe closes and it reports an exit code,
     /// without having been asked to stop.
     func crash(exitCode: Int32) {
@@ -188,9 +199,11 @@ final class FakeWorklet: @unchecked Sendable {
             return
         case .sendsMalformedFrames:
             toHost.yield(Frame.encode(Frame.user, Self.zeroLengthFrame))
+        case .rejects(let message, let code):
+            try await request.reject(message, code: code)
         case .answers:
             lock.withLock { events.append("answered \(command)") }
-            try await request.reply(command == Self.callMethodCommand ? Self.pongReply : Data("{}".utf8))
+            try await request.reply(Self.commandsWithResult.contains(command) ? Self.pongReply : Data("{}".utf8))
         }
     }
 
