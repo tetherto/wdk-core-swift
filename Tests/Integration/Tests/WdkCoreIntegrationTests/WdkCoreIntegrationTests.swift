@@ -24,7 +24,7 @@ func testMinimalWDKBundleLoad() async throws {
 struct WDKOperationTests {
     // Single shared instance — worklet starts once and stays running, so the
     // suite does not pay a start per test.
-    nonisolated(unsafe) static let wdk = WdkCore()
+    static let wdk = WdkCore()
 
     @Test("Worklet starts successfully")
     func testWorkletStarts() async throws {
@@ -417,4 +417,168 @@ struct WDKOperationTests {
         // Full teardown still works after a partial dispose.
         try await wdk.dispose()
     }
+
+    @Test("After dispose, initializeWDK works again on the same worklet")
+    func testInitializeAfterDispose() async throws {
+        // Arrange: a wallet that was initialized and disposed.
+        let wdk = WDKOperationTests.wdk
+        let seed = try await wdk.getSeedAndEntropyFromMnemonic(mnemonic: knownMnemonic)
+        try await wdk.initializeWDK(
+            encryptionKey: seed.encryptionKey, encryptedSeed: seed.encryptedSeedBuffer, config: ethereumConfig
+        )
+        try await wdk.dispose()
+
+        // Act
+        let codeAfterDispose = await errorCode { _ = try await wdk.getAddress(network: "ethereum") }
+        try await wdk.initializeWDK(
+            encryptionKey: seed.encryptionKey, encryptedSeed: seed.encryptedSeedBuffer, config: ethereumConfig
+        )
+        let address = try await wdk.getAddress(network: "ethereum")
+
+        // Assert
+        #expect(codeAfterDispose == "WDK_MANAGER_INIT")
+        #expect(address == knownAddress)
+
+        try await wdk.dispose()
+    }
+
+    @Test("resetWallets registers a network again and keeps the seed and the other networks")
+    func testResetWallets() async throws {
+        // Arrange: a wallet with two networks.
+        let wdk = WDKOperationTests.wdk
+        let seed = try await wdk.getSeedAndEntropyFromMnemonic(mnemonic: knownMnemonic)
+        let twoNetworks = """
+        {
+          "networks": {
+            "ethereum": { "blockchain": "ethereum", "config": { "chainId": 1 } },
+            "polygon": { "blockchain": "polygon", "config": { "chainId": 137 } }
+          }
+        }
+        """
+        try await wdk.initializeWDK(
+            encryptionKey: seed.encryptionKey, encryptedSeed: seed.encryptedSeedBuffer, config: twoNetworks
+        )
+
+        // Act: only ethereum is reset.
+        try await wdk.resetWallets(config: ethereumConfig)
+        let ethereumAddress = try await wdk.getAddress(network: "ethereum")
+        let polygonAddress = try await wdk.getAddress(network: "polygon")
+
+        // Assert: both networks derive the same address from the seed.
+        #expect(ethereumAddress == knownAddress)
+        #expect(polygonAddress == knownAddress)
+
+        try await wdk.dispose()
+    }
+
+    @Test("resetWallets without an initialized WDK throws the error of the worklet")
+    func testResetWalletsWithoutWallet() async throws {
+        // Arrange: a worklet without a wallet.
+        let wdk = WDKOperationTests.wdk
+        try await wdk.dispose()
+
+        // Act
+        let code = await errorCode { try await wdk.resetWallets(config: ethereumConfig) }
+
+        // Assert
+        #expect(code == "WDK_MANAGER_INIT")
+    }
+}
+
+/// A mnemonic whose first Ethereum address is `knownAddress`.
+private let knownMnemonic = "test test test test test test test test test test test junk"
+private let knownAddress = "0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266"
+
+private let ethereumConfig = """
+{
+  "networks": {
+    "ethereum": { "blockchain": "ethereum", "config": { "chainId": 1 } }
+  }
+}
+"""
+
+/// Returns the code of the `WDKError.rpcError` that `call` throws, or a note that it threw
+/// something else or nothing.
+private func errorCode(of call: () async throws -> Void) async -> String {
+    do {
+        try await call()
+        return "no error"
+    } catch WDKError.rpcError(let code, _) {
+        return code
+    } catch {
+        return "another error: \(error)"
+    }
+}
+
+/// Initializes the wallet of `knownMnemonic` on the ethereum network.
+private func initializeKnownWallet(_ wdk: WdkCore) async throws {
+    let seed = try await wdk.getSeedAndEntropyFromMnemonic(mnemonic: knownMnemonic)
+    try await wdk.initializeWDK(
+        encryptionKey: seed.encryptionKey, encryptedSeed: seed.encryptedSeedBuffer, config: ethereumConfig
+    )
+}
+
+// MARK: - Stopping the worklet (each test has a worklet of its own)
+
+@Test("Shutdown stops the worklet; the next call starts a new one, which has no wallet", .timeLimit(.minutes(1)))
+func testShutdown() async throws {
+    // Arrange: a client with an initialized wallet.
+    let wdk = WdkCore()
+    try await initializeKnownWallet(wdk)
+
+    // Act
+    let exitCode = await wdk.shutdown()
+    let codeAfterShutdown = await errorCode { _ = try await wdk.getAddress(network: "ethereum") }
+    try await initializeKnownWallet(wdk)
+    let address = try await wdk.getAddress(network: "ethereum")
+    let secondExitCode = await wdk.shutdown()
+
+    // Assert
+    #expect(exitCode == 0)
+    #expect(codeAfterShutdown == "WDK_MANAGER_INIT")
+    #expect(address == knownAddress)
+    #expect(secondExitCode == 0)
+}
+
+/// The worklets a start closure started, to stop one behind the back of the client.
+private final class StartedWorklets: @unchecked Sendable {
+    private let lock = NSLock()
+    private var started: [Started] = []
+
+    func add(_ worklet: Started) {
+        lock.withLock { started.append(worklet) }
+    }
+
+    var count: Int { lock.withLock { started.count } }
+
+    subscript(index: Int) -> Started { lock.withLock { started[index] } }
+}
+
+@Test("A worklet that was killed is replaced: a new one answers within two calls", .timeLimit(.minutes(1)))
+func testKilledWorklet() async throws {
+    // Arrange: a client with an initialized wallet, on a worklet the test can reach.
+    let worklets = StartedWorklets()
+    let wdk = WdkCore(start: { register in
+        let started = try await WdkWorklet.start(timeout: 20, handlers: register)
+        worklets.add(started)
+        return WdkSession(rpc: started.rpc, ipc: started.ipc)
+    })
+    try await initializeKnownWallet(wdk)
+
+    // Act: the worklet is killed, not asked to stop, and the test waits until it is gone. A
+    // call made in the instant after that may still be given the old session and fail; the
+    // one after it must not.
+    worklets[0].worklet.terminate()
+    await worklets[0].ipc.wait()
+    _ = try? await wdk.getAddress(network: "ethereum")
+    let codeOnNewWorklet = await errorCode { _ = try await wdk.getAddress(network: "ethereum") }
+    try await initializeKnownWallet(wdk)
+    let address = try await wdk.getAddress(network: "ethereum")
+
+    // Assert: the new worklet has no wallet until initializeWDK is called again.
+    #expect(worklets.count == 2)
+    #expect(codeOnNewWorklet == "WDK_MANAGER_INIT")
+    #expect(address == knownAddress)
+
+    await wdk.shutdown()
 }

@@ -1,9 +1,10 @@
 import Testing
 import Foundation
+import BareRPC
 import WdkCore
 
-/// Test suite for WdkCore functionality that needs no worklet: the session is the one of
-/// FakeWorklet. Run with `swift test`. The tests against a real worklet are in
+/// Test suite for WdkCore functionality that needs no worklet: the worklet is a FakeWorklet.
+/// Run with `swift test`. The tests against a real worklet are in
 /// Tests/Integration and run via ./Scripts/test-with-frameworks.sh.
 
 /// The error a start closure of these tests throws.
@@ -11,21 +12,77 @@ private struct StartFailure: Error, Equatable {
     let attempt: Int
 }
 
-/// Counts the runs of a start closure.
-private final class StartCounter: @unchecked Sendable {
+/// The fake worklets the start closure of a test started, in the order they were started.
+private final class StartedWorklets: @unchecked Sendable {
     private let lock = NSLock()
-    private var count = 0
+    private var worklets: [FakeWorklet] = []
+    private var startAttempts = 0
 
-    /// Counts one more run.
+    /// Counts one more run of the start closure.
     /// - Returns: The number of runs so far, this one included.
-    func increment() -> Int {
+    func attempt() -> Int {
         lock.withLock {
-            count += 1
-            return count
+            startAttempts += 1
+            return startAttempts
         }
     }
 
-    var value: Int { lock.withLock { count } }
+    /// Starts one more fake worklet and returns its session.
+    func start(
+        _ behaviour: FakeWorklet.Behaviour = .answers,
+        holding: Set<UInt> = [],
+        register: (CommandRouter) -> Void
+    ) async throws -> WdkSession {
+        let worklet = try await FakeWorklet(behaviour, holding: holding, register: register)
+        lock.withLock { worklets.append(worklet) }
+        return worklet.session
+    }
+
+    /// The number of runs of the start closure counted with `attempt()`.
+    var attempts: Int { lock.withLock { startAttempts } }
+
+    var count: Int { lock.withLock { worklets.count } }
+
+    subscript(index: Int) -> FakeWorklet { lock.withLock { worklets[index] } }
+}
+
+/// The bare-rpc ids of the commands these tests name.
+private enum Command {
+    static let initializeWDK: UInt = 6
+    static let resetWdkWallets: UInt = 10
+}
+
+/// Waits until `condition` holds. Gives up after five seconds, so that a test whose condition
+/// never holds fails on its assertions instead of hanging.
+private func eventually(_ condition: @escaping @Sendable () -> Bool) async {
+    for _ in 0..<5_000 where !condition() {
+        try? await Task.sleep(for: .milliseconds(1))
+    }
+}
+
+/// Describes how `call` ended: the description of the error it threw, or a note that it
+/// returned or is still pending. Awaiting a pending call directly would hang the test run
+/// instead of failing it.
+private func outcome(of call: @escaping @Sendable () async throws -> Void) async -> String? {
+    let (outcomes, continuation) = AsyncStream<String>.makeStream()
+    Task {
+        do {
+            try await call()
+            continuation.yield("returned without an error")
+        } catch {
+            continuation.yield(error.localizedDescription)
+        }
+    }
+    Task {
+        try? await Task.sleep(for: .seconds(5))
+        continuation.yield("still pending after 5 seconds")
+    }
+    return await outcomes.first { _ in true }
+}
+
+/// Makes a `callMethod` call and returns its answer as a string.
+private func ping(_ wdk: WdkCore) async throws -> String? {
+    try await wdk.callMethod(methodName: "ping", network: "none") as? String
 }
 
 // MARK: - Start
@@ -50,13 +107,13 @@ func testStartFailureIsThrown() async {
 @Test("The start is retried after it failed", .timeLimit(.minutes(1)))
 func testStartRetriedAfterFailure() async throws {
     // Arrange: a client whose worklet cannot start the first time.
-    let starts = StartCounter()
+    let worklets = StartedWorklets()
     let wdk = WdkCore(start: { register in
-        let attempt = starts.increment()
+        let attempt = worklets.attempt()
         if attempt == 1 {
             throw StartFailure(attempt: attempt)
         }
-        return FakeWorklet.answeringPong(register: register)
+        return try await worklets.start(register: register)
     })
 
     // Act: the first call fails, then the same client is used again.
@@ -66,12 +123,12 @@ func testStartRetriedAfterFailure() async throws {
     } catch {
         firstError = error
     }
-    let reply = try await wdk.callMethod(methodName: "ping", network: "none")
+    let reply = try await ping(wdk)
 
     // Assert
     #expect(firstError as? StartFailure == StartFailure(attempt: 1))
-    #expect(reply as? String == "pong")
-    #expect(starts.value == 2)
+    #expect(reply == "pong")
+    #expect(worklets.attempts == 2)
 }
 
 /// A plain run checks that every call is answered and that the worklet started once. The race
@@ -82,11 +139,8 @@ func testStartRetriedAfterFailure() async throws {
 @Test("Concurrent first calls share one start", .timeLimit(.minutes(1)))
 func testConcurrentFirstCallsShareOneStart() async throws {
     // Arrange: a client that no call has started yet.
-    let starts = StartCounter()
-    let wdk = WdkCore(start: { register in
-        _ = starts.increment()
-        return FakeWorklet.answeringPong(register: register)
-    })
+    let worklets = StartedWorklets()
+    let wdk = WdkCore(start: { register in try await worklets.start(register: register) })
     let callCount = 1024
     let longestDelay = 128
 
@@ -98,7 +152,7 @@ func testConcurrentFirstCallsShareOneStart() async throws {
                 for _ in 0..<(index % longestDelay) {
                     await Task.yield()
                 }
-                return try await wdk.callMethod(methodName: "ping", network: "none") as? String
+                return try await ping(wdk)
             }
         }
         var replies: [String?] = []
@@ -110,45 +164,186 @@ func testConcurrentFirstCallsShareOneStart() async throws {
 
     // Assert
     #expect(replies == Array(repeating: "pong", count: callCount))
-    #expect(starts.value == 1)
+    #expect(worklets.count == 1)
 }
 
-// MARK: - Session Failure
+// MARK: - A worklet that stops by itself
 
-/// Describes how `call` ended: the description of the error it threw, or a note that it
-/// returned or is still pending. Awaiting a pending call directly would hang the test run
-/// instead of failing it.
-private func outcome(of call: @escaping () async throws -> Void) async -> String? {
-    let (outcomes, continuation) = AsyncStream<String>.makeStream()
-    Task {
-        do {
-            try await call()
-            continuation.yield("returned without an error")
-        } catch {
-            continuation.yield(error.localizedDescription)
-        }
-    }
-    Task {
-        try? await Task.sleep(for: .seconds(5))
-        continuation.yield("still pending after 5 seconds")
-    }
-    return await outcomes.first { _ in true }
-}
-
-@Test("Calls made after the session failed throw the error that ended it", .timeLimit(.minutes(1)))
-func testCallsAfterSessionFailureThrowItsError() async throws {
-    // Arrange: a worklet whose first reply is a frame of length zero, which ends the session.
+@Test("After the session failed, the call in flight throws its error and the next call gets a new worklet", .timeLimit(.minutes(1)))
+func testSessionFailureIsThrownAndWorkletReplaced() async throws {
+    // Arrange: a first worklet whose reply is a frame of length zero, which ends the session,
+    // and a second one that answers.
+    let worklets = StartedWorklets()
     let wdk = WdkCore(start: { register in
-        FakeWorklet.answeringEveryFrame(with: FakeWorklet.zeroLengthFrame, register: register)
+        try await worklets.start(worklets.count == 0 ? .sendsMalformedFrames : .answers, register: register)
     })
 
     // Act: the first call is in flight when the session ends, the second is made afterwards.
     let firstOutcome = await outcome { try await wdk.workletStart() }
-    let secondOutcome = await outcome {
-        _ = try await wdk.callMethod(methodName: "ping", network: "none")
-    }
+    let reply = try await ping(wdk)
+    await worklets[0].stopped()
+
+    // Assert: the worklet whose session failed was still running, so it is stopped.
+    #expect(firstOutcome == "IPC Error: invalidMessage(\"Malformed frame\")")
+    #expect(reply == "pong")
+    #expect(worklets.count == 2)
+    #expect(worklets[0].wasStopped)
+}
+
+@Test("When the worklet crashes, the call in flight throws and the next call gets a new worklet", .timeLimit(.minutes(1)))
+func testCrashWithCallInFlight() async throws {
+    // Arrange: a first worklet that answers nothing, and a second one that answers.
+    let worklets = StartedWorklets()
+    let wdk = WdkCore(start: { register in
+        try await worklets.start(worklets.count == 0 ? .silent : .answers, register: register)
+    })
+
+    // Act: the worklet crashes while a call waits for its answer.
+    async let pending = outcome { try await wdk.workletStart() }
+    await eventually { worklets.count == 1 && worklets[0].requests.count == 1 }
+    worklets[0].crash(exitCode: 1)
+    let firstOutcome = await pending
+    let reply = try await ping(wdk)
 
     // Assert
-    #expect(firstOutcome == "IPC Error: invalidMessage(\"Malformed frame\")")
-    #expect(secondOutcome == "IPC Error: invalidMessage(\"Malformed frame\")")
+    #expect(firstOutcome == "IPC Error: Worker exited with code 1")
+    #expect(reply == "pong")
+    #expect(worklets.count == 2)
+}
+
+@Test("When the worklet crashes with no call in flight, a new worklet answers within two calls", .timeLimit(.minutes(1)))
+func testCrashWhileIdle() async throws {
+    // Arrange: a client with a worklet that already answered a call.
+    let worklets = StartedWorklets()
+    let wdk = WdkCore(start: { register in try await worklets.start(register: register) })
+    let firstReply = try await ping(wdk)
+
+    // Act: a call made in the instant the worklet goes may still reach it and fail; the one
+    // after it must not.
+    worklets[0].crash(exitCode: 1)
+    _ = try? await ping(wdk)
+    let reply = try await ping(wdk)
+
+    // Assert
+    #expect(firstReply == "pong")
+    #expect(reply == "pong")
+    #expect(worklets.count == 2)
+}
+
+// MARK: - Shutdown
+
+@Test("Shutdown stops the worklet and returns its exit code; the next call gets a new worklet", .timeLimit(.minutes(1)))
+func testShutdownStopsWorklet() async throws {
+    // Arrange: a client with a running worklet.
+    let worklets = StartedWorklets()
+    let wdk = WdkCore(start: { register in try await worklets.start(register: register) })
+    _ = try await ping(wdk)
+
+    // Act
+    let exitCode = await wdk.shutdown()
+    let stoppedBeforeNextCall = worklets[0].wasStopped
+    let reply = try await ping(wdk)
+
+    // Assert
+    #expect(exitCode == FakeWorklet.exitCodeWhenStopped)
+    #expect(stoppedBeforeNextCall)
+    #expect(reply == "pong")
+    #expect(worklets.count == 2)
+}
+
+@Test("Shutdown without a worklet returns nil and starts none", .timeLimit(.minutes(1)))
+func testShutdownWithoutWorklet() async {
+    // Arrange: a client that no call has started yet.
+    let worklets = StartedWorklets()
+    let wdk = WdkCore(start: { register in try await worklets.start(register: register) })
+
+    // Act
+    let exitCode = await wdk.shutdown()
+
+    // Assert
+    #expect(exitCode == nil)
+    #expect(worklets.count == 0)
+}
+
+@Test("Shutdown makes the call in flight throw", .timeLimit(.minutes(1)))
+func testShutdownWithCallInFlight() async throws {
+    // Arrange: a worklet that answers nothing, with a call waiting for its answer.
+    let worklets = StartedWorklets()
+    let wdk = WdkCore(start: { register in try await worklets.start(.silent, register: register) })
+    async let pending = outcome { try await wdk.workletStart() }
+    await eventually { worklets.count == 1 && worklets[0].requests.count == 1 }
+
+    // Act
+    let exitCode = await wdk.shutdown()
+    let pendingOutcome = await pending
+
+    // Assert
+    #expect(exitCode == FakeWorklet.exitCodeWhenStopped)
+    #expect(pendingOutcome == "IPC Error: channelClosed")
+}
+
+@Test("Releasing the client stops its worklet", .timeLimit(.minutes(1)))
+func testReleasedClientStopsWorklet() async throws {
+    // Arrange: a client with a running worklet, held by one reference. It made both kinds of
+    // call: one sent as it comes, and one queued as a wallet change.
+    let worklets = StartedWorklets()
+    var wdk: WdkCore? = WdkCore(start: { register in try await worklets.start(register: register) })
+    if let wdk {
+        _ = try await ping(wdk)
+        try await wdk.dispose()
+    }
+    let stoppedWhileHeld = worklets[0].wasStopped
+
+    // Act
+    wdk = nil
+    await worklets[0].stopped()
+
+    // Assert
+    #expect(!stoppedWhileHeld)
+    #expect(worklets[0].wasStopped)
+}
+
+// MARK: - Wallet Changes
+
+@Test("Calls that change the wallet are sent one after another; other calls are not held back", .timeLimit(.minutes(1)))
+func testWalletChangesAreSentInOrder() async throws {
+    // Arrange: a worklet that holds its answer to initializeWDK.
+    let worklets = StartedWorklets()
+    let wdk = WdkCore(start: { register in
+        try await worklets.start(holding: [Command.initializeWDK], register: register)
+    })
+
+    // Act: dispose is called while initializeWDK waits for its answer, and so is a read call.
+    let initialize = Task { try await wdk.initializeWDK(encryptionKey: "key", encryptedSeed: "seed", config: "{}") }
+    await eventually { worklets.count == 1 && worklets[0].requests.count == 1 }
+    let dispose = Task { try await wdk.dispose() }
+    let reply = try await ping(wdk)
+    // Long enough for dispose to reach the worklet if it were not held back.
+    try await Task.sleep(for: .milliseconds(200))
+    let whileHeld = worklets[0].log
+    worklets[0].release(Command.initializeWDK)
+    try await initialize.value
+    try await dispose.value
+
+    // Assert
+    #expect(reply == "pong")
+    #expect(whileHeld == ["received 6", "received 3", "answered 3"])
+    #expect(worklets[0].log == [
+        "received 6", "received 3", "answered 3", "answered 6", "received 2", "answered 2"
+    ])
+}
+
+@Test("resetWallets sends the configuration with the reset command", .timeLimit(.minutes(1)))
+func testResetWalletsSendsCommand() async throws {
+    // Arrange
+    let worklets = StartedWorklets()
+    let wdk = WdkCore(start: { register in try await worklets.start(register: register) })
+
+    // Act
+    try await wdk.resetWallets(config: #"{"networks":{}}"#)
+
+    // Assert
+    #expect(worklets[0].requests == [
+        FakeWorklet.Request(command: Command.resetWdkWallets, params: #"{"config":"{\"networks\":{}}"}"#)
+    ])
 }

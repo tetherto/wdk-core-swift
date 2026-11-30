@@ -3,74 +3,207 @@ import BareStowHost
 import Foundation
 import WdkCore
 
-/// The transport of a worklet that has already ended, for a handle that only has to stop.
-private struct EndedTransport: BareStowHost.Transport {
+// The generated package declares the same conformance for the session it starts.
+extension BareStowHost.IPC: @retroactive BareRPC.Transport {}
+
+/// The host end of a pipe in memory: what the fake worklet writes arrives here, and what is
+/// written here arrives at the fake worklet.
+private struct HostEnd: BareStowHost.Transport {
     typealias Element = Data
 
-    func write(_ data: Data) async throws {}
+    let input: AsyncStream<Data>
+    let output: AsyncStream<Data>.Continuation
+
+    func write(_ data: Data) async throws {
+        output.yield(data)
+    }
 
     func makeAsyncIterator() -> AsyncStream<Data>.Iterator {
-        AsyncStream<Data> { $0.finish() }.makeAsyncIterator()
+        input.makeAsyncIterator()
     }
 }
 
-/// Stand-ins for the worklet: the other end of a bare-rpc session that runs in memory, so that
-/// a test decides what the worklet answers.
-enum FakeWorklet {
+/// A stand-in for the worklet that runs in memory, so that a test decides what the worklet
+/// answers and when it stops. The core reaches it as it reaches a real one: through an `IPC`
+/// of bare-stow-host-swift and a bare-rpc session over it. The fake is the other end of both.
+final class FakeWorklet: @unchecked Sendable {
+    /// What the fake does with the requests it receives.
+    enum Behaviour {
+        /// Answers every request: `callMethod` with `pongReply`, the others with `{}`.
+        case answers
+        /// Answers no request.
+        case silent
+        /// Answers every request with a frame of length zero, which is not a valid bare-rpc
+        /// frame and ends the session.
+        case sendsMalformedFrames
+    }
+
+    /// A request the fake received.
+    struct Request: Equatable {
+        let command: UInt
+        let params: String
+    }
+
     /// The answer of the fake to `callMethod`: the JSON text of the string "pong".
     static let pongReply = Data(#"{"result":"\"pong\""}"#.utf8)
 
-    /// A frame of length zero, which is not a valid bare-rpc frame.
-    static let zeroLengthFrame = Data([0, 0, 0, 0])
-
-    /// Starts a session with a peer that answers every `callMethod` with `pongReply`.
-    ///
-    /// - Parameter register: The registration the core passes to its start closure.
-    static func answeringPong(register: (CommandRouter) -> Void) -> WdkSession {
-        let (toWorklet, fromHost) = AsyncStream<Data>.makeStream()
-        let (toHost, fromWorklet) = AsyncStream<Data>.makeStream()
-
-        let workletRouter = CommandRouter()
-        workletRouter.on(request: callMethodCommand) { _ in pongReply }
-        // The session keeps itself alive while its transport is open.
-        _ = RPC(
-            AnyTransport(
-                toWorklet,
-                write: { fromWorklet.yield($0) },
-                close: { fromWorklet.finish() }
-            ),
-            handler: workletRouter
-        )
-
-        return session(input: toHost, register: register) { fromHost.yield($0) }
-    }
-
-    /// Starts a session with a peer that answers every frame it receives with `frame`.
-    ///
-    /// - Parameters:
-    ///   - frame: The bytes the peer writes back.
-    ///   - register: The registration the core passes to its start closure.
-    static func answeringEveryFrame(with frame: Data, register: (CommandRouter) -> Void) -> WdkSession {
-        let (toHost, fromWorklet) = AsyncStream<Data>.makeStream()
-
-        return session(input: toHost, register: register) { _ in fromWorklet.yield(frame) }
-    }
+    /// The exit code the fake reports when it is asked to stop.
+    static let exitCodeWhenStopped: Int32 = 0
 
     /// The bare-rpc id of the `callMethod` command of the worklet.
     private static let callMethodCommand: UInt = 3
 
-    private static func session(
-        input: AsyncStream<Data>,
-        register: (CommandRouter) -> Void,
-        write: @escaping @Sendable (Data) -> Void
-    ) -> WdkSession {
+    /// A frame of length zero, which is not a valid bare-rpc frame.
+    private static let zeroLengthFrame = Data([0, 0, 0, 0])
+
+    /// The session the core gets from its start closure.
+    let session: WdkSession
+
+    private let toHost: AsyncStream<Data>.Continuation
+    private let behaviour: Behaviour
+
+    private let lock = NSLock()
+    private var receivedRequests: [Request] = []
+    private var events: [String] = []
+    private var heldCommands: Set<UInt> = []
+    private var heldAnswers: [UInt: [CheckedContinuation<Void, Never>]] = [:]
+    private var stopRequested = false
+    private var stopWaiters: [CheckedContinuation<Void, Never>] = []
+
+    /// Starts a fake worklet and waits until it is ready.
+    ///
+    /// - Parameters:
+    ///   - behaviour: What the fake does with the requests it receives.
+    ///   - holding: The commands whose answer waits for `release(_:)`.
+    ///   - register: The registration the core passes to its start closure.
+    init(
+        _ behaviour: Behaviour = .answers,
+        holding: Set<UInt> = [],
+        register: (CommandRouter) -> Void
+    ) async throws {
+        self.behaviour = behaviour
+        heldCommands = holding
+
+        let (fromHost, toWorklet) = AsyncStream<Data>.makeStream()
+        let (fromWorklet, toHost) = AsyncStream<Data>.makeStream()
+        self.toHost = toHost
+
+        let ipc = BareStowHost.IPC(
+            HostEnd(input: fromWorklet, output: toWorklet),
+            kill: { toHost.finish() }
+        )
         let router = CommandRouter()
         register(router)
-        let rpc = RPC(AnyTransport(input, write: { write($0) }), handler: router)
+        session = WdkSession(rpc: RPC(ipc, handler: router), ipc: ipc)
 
-        let ipc = BareStowHost.IPC(EndedTransport(), kill: {})
-        ipc.exited(code: 0)
+        // The bare-rpc session of the worklet, fed with the user frames the host writes. It
+        // keeps itself alive while its transport is open.
+        let (requests, toRPC) = AsyncStream<Data>.makeStream()
+        _ = RPC(
+            AnyTransport(requests, write: { toHost.yield(Frame.encode(Frame.user, $0)) }),
+            onRequest: { [weak self] request in try await self?.answer(request) }
+        )
 
-        return WdkSession(rpc: rpc, ipc: ipc)
+        Task { [weak self] in
+            var decoder = FrameDecoder()
+            for await chunk in fromHost {
+                for (tag, payload) in decoder.feed(chunk) {
+                    if tag == Frame.user {
+                        toRPC.yield(payload)
+                    } else if decodeControl(payload)?["type"] as? String == "terminate" {
+                        self?.stop(ipc)
+                    }
+                }
+            }
+            toRPC.finish()
+        }
+
+        toHost.yield(Frame.control("ready"))
+        try await ipc.ready()
+    }
+
+    /// The requests received so far, in the order they arrived.
+    var requests: [Request] {
+        lock.withLock { receivedRequests }
+    }
+
+    /// What happened so far, in order: "received <command>" and "answered <command>".
+    var log: [String] {
+        lock.withLock { events }
+    }
+
+    /// Whether the fake was asked to stop, as `IPC.terminate()` asks.
+    var wasStopped: Bool {
+        lock.withLock { stopRequested }
+    }
+
+    /// Waits until the fake is asked to stop.
+    func stopped() async {
+        await withCheckedContinuation { continuation in
+            let stopped = lock.withLock {
+                if !stopRequested { stopWaiters.append(continuation) }
+                return stopRequested
+            }
+            if stopped { continuation.resume() }
+        }
+    }
+
+    /// Lets the held answers to `command` go, and answers it at once from now on.
+    func release(_ command: UInt) {
+        let waiting = lock.withLock {
+            heldCommands.remove(command)
+            return heldAnswers.removeValue(forKey: command) ?? []
+        }
+        for answer in waiting { answer.resume() }
+    }
+
+    /// Ends the fake as a worklet that crashed: its pipe closes and it reports an exit code,
+    /// without having been asked to stop.
+    func crash(exitCode: Int32) {
+        toHost.finish()
+        session.ipc.exited(code: exitCode)
+    }
+
+    private func answer(_ request: IncomingRequest) async throws {
+        let command = request.command
+        lock.withLock {
+            receivedRequests.append(
+                Request(command: command, params: String(decoding: request.data ?? Data(), as: UTF8.self))
+            )
+            events.append("received \(command)")
+        }
+        await withCheckedContinuation { continuation in
+            let held = lock.withLock {
+                if heldCommands.contains(command) {
+                    heldAnswers[command, default: []].append(continuation)
+                    return true
+                }
+                return false
+            }
+            if !held { continuation.resume() }
+        }
+
+        switch behaviour {
+        case .silent:
+            return
+        case .sendsMalformedFrames:
+            toHost.yield(Frame.encode(Frame.user, Self.zeroLengthFrame))
+        case .answers:
+            lock.withLock { events.append("answered \(command)") }
+            try await request.reply(command == Self.callMethodCommand ? Self.pongReply : Data("{}".utf8))
+        }
+    }
+
+    /// Stops as a worklet that was asked to: reports its exit code and closes its pipe.
+    private func stop(_ ipc: BareStowHost.IPC) {
+        let waiters = lock.withLock {
+            stopRequested = true
+            defer { stopWaiters = [] }
+            return stopWaiters
+        }
+        toHost.yield(Frame.control("exit", ["code": Int(Self.exitCodeWhenStopped)]))
+        toHost.finish()
+        ipc.exited(code: Self.exitCodeWhenStopped)
+        for waiter in waiters { waiter.resume() }
     }
 }
