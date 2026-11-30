@@ -5,6 +5,10 @@
 # package of Tests/Integration and runs the tests against it.
 #
 # Arguments are passed to both `swift test` runs, for example --filter <name>.
+#
+# Environment:
+#   WDK_TEST_CONFIG   Worklet configuration in Tests/Integration (default: wdk.config.js, which
+#                     runs on V8). Set it to wdk.config.javascriptcore.js for JavaScriptCore.
 
 set -e
 
@@ -13,9 +17,9 @@ cd "$(dirname "$0")/.."
 echo "Running WdkCore unit tests..."
 swift test "$@"
 
-# Generates Tests/Integration/wdk-worklet from Tests/Integration/wdk.config.js, the same way
-# an app does. It returns at once when the package is already up to date.
-js/scripts/bootstrap-app.sh --app-root Tests/Integration
+# Generates Tests/Integration/wdk-worklet from the configuration in Tests/Integration, the
+# same way an app does. It returns at once when the package is already up to date.
+js/scripts/bootstrap-app.sh --app-root Tests/Integration --config "${WDK_TEST_CONFIG:-wdk.config.js}"
 
 cd Tests/Integration
 
