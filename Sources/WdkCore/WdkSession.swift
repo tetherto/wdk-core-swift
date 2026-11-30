@@ -17,7 +17,9 @@ import BareStowHost
 
 /// What the core needs from a started worklet.
 public struct WdkSession: Sendable {
-    /// The session that carries the commands.
+    /// The session that carries the commands. It must run over `ipc`, as the session of the
+    /// generated package does: bare-rpc closes its transport when a session ends, and that
+    /// is what stops a worklet whose session failed.
     public let rpc: RPC
     /// The handle that stops the worklet and reports its exit.
     public let ipc: BareStowHost.IPC

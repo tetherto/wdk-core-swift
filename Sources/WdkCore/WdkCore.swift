@@ -13,7 +13,6 @@
 // limitations under the License.
 import Foundation
 import BareRPC
-import BareStowHost
 
 // MARK: - WdkCore
 
@@ -27,7 +26,7 @@ import BareStowHost
 /// `initializeWDK` again.
 /// An instance can be used from any task. Releasing the last reference to it stops its
 /// worklet.
-public final class WdkCore: @unchecked Sendable {
+public final class WdkCore: Sendable {
     /// The commands of the worklet, by their bare-rpc id.
     private enum Command: UInt {
         case workletStart = 1
@@ -54,23 +53,10 @@ public final class WdkCore: @unchecked Sendable {
         }
     }
 
-    /// A worklet of this instance: its start, which is running or has ended.
-    private struct StartedWorklet {
-        /// Tells the worklets of one instance apart.
-        let id: Int
-        let session: Task<WdkSession, Error>
-    }
-
     /// The code reported for an error the worklet sent without one.
     private static let unknownErrorCode = "UNKNOWN"
 
-    private let start: WdkWorkletStart
-
-    // The three below are only read and written while `lock` is held.
-    private var worklet: StartedWorklet?
-    private var startedWorklets = 0
-    private var lastWalletChange: Task<Void, Never>?
-    private let lock = NSLock()
+    private let worklet: CurrentWorklet
 
     /// Creates a core that gets its worklet from `start`.
     ///
@@ -79,74 +65,12 @@ public final class WdkCore: @unchecked Sendable {
     /// - Parameter start: Starts a worklet and returns its session. It runs once per worklet:
     ///   on the first call, and again on the first call after a worklet stopped.
     public init(start: @escaping WdkWorkletStart) {
-        self.start = start
+        worklet = CurrentWorklet(start: start)
     }
 
     deinit {
-        guard let worklet else { return }
-
-        Self.stop(worklet)
-    }
-
-    /// Stops a worklet without waiting for it.
-    /// Through the IPC handle, which lets the worklet stop by itself and only kills it if
-    /// it does not. A start that is still running is waited for, so its worklet is stopped too.
-    private static func stop(_ worklet: StartedWorklet) {
-        Task {
-            guard let session = try? await worklet.session.value else { return }
-            await session.ipc.terminate()
-        }
-    }
-
-    /// Returns the worklet of the instance, starting one if it has none.
-    /// Synchronous so that NSLock is never held across a suspension point.
-    private func currentWorklet() -> StartedWorklet {
-        lock.lock()
-        defer { lock.unlock() }
-
-        if let worklet { return worklet }
-
-        startedWorklets += 1
-        let id = startedWorklets
-        let session = Task<WdkSession, Error> { [start, weak self] in
-            // The core registers no handler yet: the worklet sends it nothing but answers.
-            let session = try await start { _ in }
-
-            // When the session ends, because the worklet died or sent what is not a valid
-            // message, the worklet is forgotten, so that the next call starts a new one, and
-            // stopped in case it is still running.
-            Task { [weak self] in
-                _ = try? await session.rpc.wait()
-                self?.forget(id)
-                await session.ipc.terminate()
-            }
-            return session
-        }
-        let started = StartedWorklet(id: id, session: session)
-        worklet = started
-        return started
-    }
-
-    /// Returns the worklet of the instance, if it has one, and leaves the instance without.
-    /// Synchronous so that NSLock is never held across a suspension point.
-    private func takeWorklet() -> StartedWorklet? {
-        lock.lock()
-        defer { lock.unlock() }
-
-        let taken = worklet
-        worklet = nil
-        return taken
-    }
-
-    /// Forgets the worklet with this identifier, unless a newer one already replaced it.
-    /// Synchronous so that NSLock is never held across a suspension point.
-    private func forget(_ id: Int) {
-        lock.lock()
-        defer { lock.unlock() }
-
-        if worklet?.id == id {
-            worklet = nil
-        }
+        // Nothing else stops the worklet of a core that is released.
+        Task { [worklet] in await worklet.stop() }
     }
 
     // MARK: - Core RPC Call
@@ -169,12 +93,12 @@ public final class WdkCore: @unchecked Sendable {
     /// A failed start is not kept: the callers that were waiting for it receive its error,
     /// and the next call starts a new one.
     private func request(_ command: Command, data: Data) async throws -> Data? {
-        let worklet = currentWorklet()
+        let starting = await worklet.current()
         let session: WdkSession
         do {
-            session = try await worklet.session.value
+            session = try await starting.value
         } catch {
-            forget(worklet.id)
+            await worklet.forget(starting)
             throw error
         }
 
@@ -188,8 +112,7 @@ public final class WdkCore: @unchecked Sendable {
             // Any other error is the one that ended the session. The worklet is forgotten
             // here too, not only when the end of its session is noticed, so that the call
             // made right after this one already gets a new worklet.
-            forget(worklet.id)
-            Self.stop(worklet)
+            await worklet.forget(starting)
             throw WDKError.ipcError(String(describing: error))
         }
     }
@@ -198,28 +121,13 @@ public final class WdkCore: @unchecked Sendable {
     /// on this instance have arrived. Two of them sent at the same time would be handled by
     /// the worklet at the same time, with a wallet in a state nobody knows.
     private func requestInOrder(_ command: Command, data: Data) async throws -> Data? {
-        let request = queueWalletChange(command, data: data)
+        let queued = await worklet.queue { try await self.request(command, data: data) }
 
         return try await withTaskCancellationHandler {
-            try await request.value
+            try await queued.value
         } onCancel: {
-            request.cancel()
+            queued.cancel()
         }
-    }
-
-    /// Queues a request behind the last one that changes the wallet.
-    /// Synchronous so that NSLock is never held across a suspension point.
-    private func queueWalletChange(_ command: Command, data: Data) -> Task<Data?, Error> {
-        lock.lock()
-        defer { lock.unlock() }
-
-        let earlier = lastWalletChange
-        let request = Task<Data?, Error> {
-            await earlier?.value
-            return try await self.request(command, data: data)
-        }
-        lastWalletChange = Task { _ = try? await request.value }
-        return request
     }
 
     /// Send a command to the worklet and await its response.
@@ -255,12 +163,7 @@ public final class WdkCore: @unchecked Sendable {
     /// - Returns: The exit code of the worklet, or `nil` if none was running or it reported none
     @discardableResult
     public func shutdown() async -> Int32? {
-        // A start that is still running is waited for, so its worklet is stopped too.
-        guard let stopping = takeWorklet(), let session = try? await stopping.session.value else {
-            return nil
-        }
-
-        return await session.ipc.terminate()
+        await worklet.stop()
     }
 
     /// Generate entropy and encrypt it (for new wallet creation)
