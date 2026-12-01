@@ -119,11 +119,11 @@ The package cannot do this for you, because entitlements belong to the app targe
 | | V8 (default) | JavaScriptCore |
 | --- | --- | --- |
 | On a device | Needs Extended Virtual Addressing | Runs without it. Speed not measured yet |
-| iOS simulator | Worklet start and first call in about 0.8 s | About 0.4 s. Crashes on the iOS 26.3 runtime, see [Known limitations](#known-limitations) |
+| iOS simulator | Worklet start and first call in about 0.9 s | About 0.4 s with its JIT, about 2 s with the JIT off. Crashes on the iOS 26.3 runtime, see [Known limitations](#known-limitations) |
 | macOS | Worklet start and first call in 0.17 s | 1.9 s, and about ten times slower across the test suite |
 | App size (the starter app, device build) | About 38 MB | About 13 MB |
 
-The macOS difference shows in this repository's tests: the worklet suite takes about a second on V8 and about a minute on JavaScriptCore. Do not read the simulator figure as a promise for a device: in the simulator JavaScriptCore uses its JIT, and an app on a device does not get one. The measurements are in [`js/README.md`](js/README.md#engine).
+The macOS difference shows in this repository's tests: the worklet suite takes about a second on V8 and about a minute on JavaScriptCore. Do not read the faster simulator figure as a promise for a device: in the simulator JavaScriptCore uses its JIT, and an app on a device does not get one. The figure with the JIT off is the closest we have to a device, where nothing is measured yet. The measurements are in [`js/README.md`](js/README.md#engine).
 
 ## Quick start
 
@@ -260,7 +260,7 @@ A `WorkletStop` carries `message`, and where bare-stow reports them a `code` suc
 
 ## Known limitations
 
-- **JavaScriptCore crashes on the iOS 26.3 simulator runtime.** On runtime 26.3.1 (23D8133) the starter app ended inside the system JavaScriptCore within a second of launch in 3 of 6 runs, two of them in `JSRopeString::resolveToBuffer`. A build that crashed there has not crashed on the iOS 26.5 runtime, and it ran on a device. With JavaScriptCore, use another simulator runtime. Details in [`js/README.md`](js/README.md#engine).
+- **JavaScriptCore crashes on the iOS 26.3 simulator runtime.** On runtime 26.3.1 (23D8133) the starter app ended inside the system JavaScriptCore within a second of launch in 3 of 6 runs, two of them in `JSRopeString::resolveToBuffer`. A build that crashed there finished 25 of 25 runs on the iOS 26.5 runtime, and it ran on a device. With JavaScriptCore, use another simulator runtime. Details in [`js/README.md`](js/README.md#engine).
 - **JavaScriptCore is about ten times slower than V8 on macOS.** See [step 3](#3-for-a-device-enable-extended-virtual-addressing).
 - **Intel (x86_64) does not link.** bare-kit-swift 2.5.0 ships a linker stub that lists arm64 only. This affects Intel Macs and the x86_64 simulator.
 - **Each stopped worklet leaves something behind.** One parked thread, and about 0.2 to 0.3 MB of memory (iOS 26.3 simulator, 200 stop and start cycles). Prefer `dispose()` to `shutdown()` for anything you do often.
