@@ -22,7 +22,7 @@ Your code imports `WdkWorklet`, which brings `WdkCore` with it, and creates the 
 - iOS 15+ or macOS 13+, on Apple silicon. Intel (x86_64) builds do not link yet, see [Known limitations](#known-limitations).
 - Xcode 16.3 or newer. Developed and tested on Xcode 27.1.
 - To generate the worklet package: Node.js `^22.21.0` or `>=24.9.0` with npm, and git.
-- To run on a device with V8: the Extended Virtual Addressing capability, which needs a paid developer team. See [step 3](#3-for-a-device-enable-extended-virtual-addressing).
+- To run on a device with V8: the Extended Virtual Addressing capability, which needs a paid developer team. Without one, use JavaScriptCore. See [step 3](#3-for-a-device-enable-extended-virtual-addressing).
 
 ## Setup
 
@@ -113,6 +113,17 @@ With V8, an app that runs on a device must be signed with the Extended Virtual A
 - **With XcodeGen** the project is written again on every run: declare the entitlement in `project.yml`, or add the capability again after generating.
 
 The package cannot do this for you, because entitlements belong to the app target. The requirement comes from the V8 build inside Bare Kit, see [chromium-prebuilds](https://github.com/holepunchto/chromium-prebuilds#readme).
+
+**Without a paid team, use JavaScriptCore.** Set `options.engine: 'javascriptcore'` in `wdk.config.js` and generate again. It needs no capability. What you trade:
+
+| | V8 (default) | JavaScriptCore |
+| --- | --- | --- |
+| On a device | Needs Extended Virtual Addressing | Runs without it. Speed not measured yet |
+| iOS simulator | Worklet start and first call in about 0.8 s | About 0.4 s. Crashes on the iOS 26.3 runtime, see [Known limitations](#known-limitations) |
+| macOS | Worklet start and first call in 0.17 s | 1.9 s, and about ten times slower across the test suite |
+| App size (the starter app, device build) | About 38 MB | About 13 MB |
+
+The macOS difference shows in this repository's tests: the worklet suite takes about a second on V8 and about a minute on JavaScriptCore. Do not read the simulator figure as a promise for a device: in the simulator JavaScriptCore uses its JIT, and an app on a device does not get one. The measurements are in [`js/README.md`](js/README.md#engine).
 
 ## Quick start
 
@@ -249,12 +260,13 @@ A `WorkletStop` carries `message`, and where bare-stow reports them a `code` suc
 
 ## Known limitations
 
-- **V8 is the supported engine. JavaScriptCore is experimental.** With `engine: 'javascriptcore'` the package builds and this repository's suite passes on macOS, about ten times slower than V8. On the iOS 26.3 simulator the starter app crashed inside the system JavaScriptCore within a second of launch (one run). Details in [`js/README.md`](js/README.md#engine).
+- **JavaScriptCore crashes on the iOS 26.3 simulator runtime.** On runtime 26.3.1 (23D8133) the starter app ended inside the system JavaScriptCore within a second of launch in 3 of 6 runs, two of them in `JSRopeString::resolveToBuffer`. A build that crashed there has not crashed on the iOS 26.5 runtime, and it ran on a device. With JavaScriptCore, use another simulator runtime. Details in [`js/README.md`](js/README.md#engine).
+- **JavaScriptCore is about ten times slower than V8 on macOS.** See [step 3](#3-for-a-device-enable-extended-virtual-addressing).
 - **Intel (x86_64) does not link.** bare-kit-swift 2.5.0 ships a linker stub that lists arm64 only. This affects Intel Macs and the x86_64 simulator.
 - **Each stopped worklet leaves something behind.** One parked thread, and about 0.2 to 0.3 MB of memory (iOS 26.3 simulator, 200 stop and start cycles). Prefer `dispose()` to `shutdown()` for anything you do often.
 - **A worklet that fails while loading ends the app.** A damaged bundle aborts the process before Swift can catch anything. Errors in a running worklet do not.
 - **Module events have not been run against a real module yet.** `callModule` and `moduleEvents` are tested against a stand-in worklet, and events are not guaranteed to arrive in the order they were sent.
-- **Not run yet:** a complete run on a physical device (the one run so far was signed without Extended Virtual Addressing and ended at the worklet start), background suspension on a device, Xcode 16.3 itself.
+- **Not run yet:** V8 on a physical device with Extended Virtual Addressing (the one V8 run so far was signed without it and ended at the worklet start; the device runs that passed used JavaScriptCore), Xcode 16.3 itself.
 - **The command plugin is compiled in every build** of an app that depends on this package. It does not run during a build.
 
 ## Migrating from 0.9
