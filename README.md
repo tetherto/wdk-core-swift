@@ -22,6 +22,7 @@ Your code imports `WdkWorklet`, which brings `WdkCore` with it, and creates the 
 - iOS 15+ or macOS 13+, on Apple silicon. Intel (x86_64) builds do not link yet, see [Known limitations](#known-limitations).
 - Xcode 16.3 or newer. Developed and tested on Xcode 27.1.
 - To generate the worklet package: Node.js `^22.21.0` or `>=24.9.0` with npm, and git.
+- To run on a device with V8: the Extended Virtual Addressing capability, which needs a paid developer team. See [step 3](#3-for-a-device-enable-extended-virtual-addressing).
 
 ## Setup
 
@@ -102,6 +103,16 @@ Here the hook regenerates the package, so ignore it: add `wdk-worklet/` and `.wd
 > **Until `1.0.0-beta.1` is tagged**, use the branch instead: `feat/bare-stow-core` in both lines of the hook, and a `WdkCore` entry under `packages` with the same `url` and `branch`, so that it takes the place of the release the generated package asks for.
 
 In all three forms a second run generates nothing again and works offline while the configuration and the pinned toolchain are unchanged. `WDK_REFRESH=1` forces a new generation.
+
+### 3. For a device: enable Extended Virtual Addressing
+
+With V8, an app that runs on a device must be signed with the Extended Virtual Addressing capability. Without it the app ends at the first worklet start with `Fatal process out of memory: Failed to reserve virtual memory for process-wide V8 pointer compression cage`. Simulators and macOS are not affected, so the first sign is a crash on a phone.
+
+- **In Xcode:** the app target > **Signing & Capabilities** > **+ Capability** > **Extended Virtual Addressing**. This adds `com.apple.developer.kernel.extended-virtual-addressing` to the app's entitlements.
+- **It needs a paid developer team.** Xcode does not offer the capability to a free personal team.
+- **With XcodeGen** the project is written again on every run: declare the entitlement in `project.yml`, or add the capability again after generating.
+
+The package cannot do this for you, because entitlements belong to the app target. The requirement comes from the V8 build inside Bare Kit, see [chromium-prebuilds](https://github.com/holepunchto/chromium-prebuilds#readme).
 
 ## Quick start
 
@@ -243,7 +254,7 @@ A `WorkletStop` carries `message`, and where bare-stow reports them a `code` suc
 - **Each stopped worklet leaves something behind.** One parked thread, and about 0.2 to 0.3 MB of memory (iOS 26.3 simulator, 200 stop and start cycles). Prefer `dispose()` to `shutdown()` for anything you do often.
 - **A worklet that fails while loading ends the app.** A damaged bundle aborts the process before Swift can catch anything. Errors in a running worklet do not.
 - **Module events have not been run against a real module yet.** `callModule` and `moduleEvents` are tested against a stand-in worklet, and events are not guaranteed to arrive in the order they were sent.
-- **Not run yet:** a physical device, background suspension on a device, Xcode 16.3 itself.
+- **Not run yet:** a complete run on a physical device (the one run so far was signed without Extended Virtual Addressing and ended at the worklet start), background suspension on a device, Xcode 16.3 itself.
 - **The command plugin is compiled in every build** of an app that depends on this package. It does not run during a build.
 
 ## Migrating from 0.9
@@ -258,6 +269,7 @@ A `WorkletStop` carries `message`, and where bare-stow reports them a `code` suc
 | An instance is never torn down; a failed one is dead | `shutdown()`; a stopped worklet is replaced on the next call |
 | `nonisolated(unsafe)` to share an instance in Swift 6 | `WdkCore` is `Sendable` |
 | iOS 14 | iOS 15, Xcode 16.3 or newer |
+| No capability needed on a device | Extended Virtual Addressing on the app, see [step 3](#3-for-a-device-enable-extended-virtual-addressing) |
 | `bootstrap-app.sh --platform … --engine …` | `bootstrap-app.sh --app-root`; the engine and the hosts come from `options` |
 
 Every other method keeps its name, its parameters and its result type. The texts of `localizedDescription` are unchanged.
