@@ -44,7 +44,8 @@ A configuration must not have an `output` section.
 **JavaScriptCore is experimental.** Set `options.engine: 'javascriptcore'`; the generated package then needs Swift tools 6.1 and selects the engine with a package trait of bare-kit-swift. Checked on 2026-11-30:
 
 - macOS: this repository's worklet suite passes, about ten times slower than V8 (one worklet start and a first call take 1.9 s against 0.17 s).
-- iOS 26.3 simulator: the starter app builds and answers its first call, then crashes inside the system JavaScriptCore (`JSRopeString::resolveToBuffer`) within a second. The same crash was seen on the 0.9 line; [#22](https://github.com/tetherto/wdk-core-swift/issues/22), now closed, has that investigation.
+- iOS 26.3 simulator (runtime 26.3.1, build 23D8133, under Xcode 27.1): the starter app builds and answers its first call, then crashes inside the system JavaScriptCore (`JSRopeString::resolveToBuffer`) within a second. The same crash was seen on the 0.9 line; [#22](https://github.com/tetherto/wdk-core-swift/issues/22), now closed, has that investigation.
+- On that runtime Safari's own web content process crashed once in the same function, with no Bare code in it, so the fault may be in the simulator runtime. Not yet run on another runtime or on a device.
 
 An app can only include one engine.
 

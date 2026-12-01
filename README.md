@@ -231,7 +231,7 @@ A `WorkletStop` carries `message`, and where bare-stow reports them a `code` suc
 
 - **It is replaced on the next call**, not at once. The calls that were waiting, and the wallet changes queued behind them, throw `workletStopped`.
 - **A new worklet has no wallet.** Every wallet call answers `wdkManagerInit` until you call `initializeWDK` again. The core does not keep your keys to do it for you.
-- **The first call after a death either throws once or is already answered by the new worklet.** Handle both: treat `workletStopped` and `wdkManagerInit` as "initialize again".
+- **The first call after a death either throws once or is already answered by the new worklet.** Handle both: treat `workletStopped` and `wdkManagerInit` as "initialize again". Initialize once for all the calls that are waiting: a second `initializeWDK` while reads are running can make a read fail with `walletError`.
 - **`initializeWDK` can return while the worklet is going away.** If a shutdown or a death overlaps it, the call may succeed on a worklet that is gone a moment later. The next call then answers `wdkManagerInit`.
 - **To lock or switch a wallet, use `dispose()`**, which keeps the worklet. `shutdown()` is for releasing the worklet itself.
 - **Wallet changes run in order.** `initializeWDK`, `registerWallet`, `registerProtocol`, `resetWallets` and `dispose` made on one instance are sent one after another. Other calls run concurrently.
