@@ -6,7 +6,7 @@
     "node": "^22.21.0 || >=24.9.0"
   },
   "dependencies": {
-    "@tetherto/pear-wrk-wdk": "git+https://github.com/claudiovb/pear-wrk-wdk.git#1c72715",
+    "@tetherto/pear-wrk-wdk": "git+https://github.com/claudiovb/pear-wrk-wdk.git#8de889c",
     "bare-stow-runtime": "0.1.2",
     "bare-wdk-runtime": "3.0.2"
   },
