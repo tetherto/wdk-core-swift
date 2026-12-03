@@ -11,7 +11,7 @@
     "bare-wdk-runtime": "3.0.2"
   },
   "devDependencies": {
-    "@tetherto/wdk-worklet-bundler": "git+https://github.com/claudiovb/wdk-worklet-bundler.git#a9d9665"
+    "@tetherto/wdk-worklet-bundler": "git+https://github.com/claudiovb/wdk-worklet-bundler.git#f91bdb9"
   },
   "overrides": {
     "bare-node-runtime": "npm:bare-wdk-runtime@3.0.2"
