@@ -19,7 +19,7 @@ Your code imports `WdkWorklet`, which brings `WdkCore` with it, and creates the 
 
 ## Requirements
 
-- iOS 15+ or macOS 13+, on Apple silicon. Intel (x86_64) builds do not link yet, see [Known limitations](#known-limitations).
+- iOS 15+ or macOS 13+. Intel (x86_64) builds need bare-kit-swift 2.5.1 or newer, see [Known limitations](#known-limitations).
 - Xcode 16.3 or newer. Developed and tested on Xcode 27.1.
 - To generate the worklet package: Node.js `^22.21.0` or `>=24.9.0` with npm, and git.
 - To run on a device with V8: the Extended Virtual Addressing capability, which needs a paid developer team. Without one, use JavaScriptCore. See [step 3](#3-for-a-device-enable-extended-virtual-addressing).
@@ -262,8 +262,8 @@ A `WorkletStop` carries `message`, and where bare-stow reports them a `code` suc
 
 - **JavaScriptCore crashes on the iOS 26.3 simulator runtime.** On runtime 26.3.1 (23D8133) the starter app ended inside the system JavaScriptCore within a second of launch in 3 of 6 runs, two of them in `JSRopeString::resolveToBuffer`. A build that crashed there finished 25 of 25 runs on the iOS 26.5 runtime, and it ran on a device. With JavaScriptCore, use another simulator runtime. Details in [`js/README.md`](js/README.md#engine).
 - **JavaScriptCore is about ten times slower than V8 on macOS.** See [step 3](#3-for-a-device-enable-extended-virtual-addressing).
-- **Intel (x86_64) does not link.** bare-kit-swift 2.5.0 ships a linker stub that lists arm64 only. This affects Intel Macs and the x86_64 simulator.
-- **Each stopped worklet leaves something behind.** One parked thread, and about 0.2 to 0.3 MB of memory (iOS 26.3 simulator, 200 stop and start cycles). Prefer `dispose()` to `shutdown()` for anything you do often.
+- **Intel (x86_64) needs bare-kit-swift 2.5.1.** The generated package also accepts 2.5.0, which does not link for x86_64; if your `Package.resolved` has 2.5.0, update your packages. x86_64 builds link on 2.5.1 but have not been run.
+- **A worklet that ends without `shutdown()` leaves about one thread behind.** Ten worklets ended from outside the core left 11 more threads on V8 and 13 on JavaScriptCore (iOS 26.5 simulator). `shutdown()` does not: 200 stop and start cycles added about four threads in all, and the memory came back.
 - **A worklet that fails while loading ends the app.** A damaged bundle aborts the process before Swift can catch anything. Errors in a running worklet do not.
 - **Module events have not been run against a real module yet.** `callModule` and `moduleEvents` are tested against a stand-in worklet, and events are not guaranteed to arrive in the order they were sent.
 - **Not run yet:** V8 on a physical device with Extended Virtual Addressing (the one V8 run so far was signed without it and ended at the worklet start; the device runs that passed used JavaScriptCore), Xcode 16.3 itself.

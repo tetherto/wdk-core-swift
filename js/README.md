@@ -61,4 +61,4 @@ An app can only include one engine.
 
 **`@tetherto/wdk` and the wallet and protocol packages are not pinned.** The bundler installs the ones your configuration needs at their latest version, the first time it runs. They stay at that version in `.wdk` until the pinned toolchain changes or you delete the folder. To hold one at a version, add it to `package.json` in a fork of this repository.
 
-Last run with `@tetherto/wdk` 1.0.0-beta.23, `@tetherto/wdk-wallet-evm` 1.0.0-beta.27 and `@tetherto/wdk-wallet-btc` 1.0.0-beta.18.
+Last run with `@tetherto/wdk` 1.0.0-beta.24 and `@tetherto/wdk-wallet-evm` 1.0.0-beta.29.
