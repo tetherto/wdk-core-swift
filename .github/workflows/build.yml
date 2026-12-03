@@ -15,8 +15,16 @@ concurrency:
 
 jobs:
   test:
-    name: Test / macOS
-    runs-on: macos-26
+    name: Test / ${{ matrix.name }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: macOS
+            runner: macos-26
+          - name: macOS Intel
+            runner: macos-26-intel
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
@@ -24,6 +32,7 @@ jobs:
       # The image brings Xcode and a Node.js that the bundler accepts (^22.21.0 or >=24.9.0).
       - name: Show the toolchain
         run: |
+          uname -m
           xcodebuild -version
           swift --version
           node --version

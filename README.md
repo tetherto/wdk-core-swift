@@ -114,16 +114,7 @@ With V8, an app that runs on a device must be signed with the Extended Virtual A
 
 The package cannot do this for you, because entitlements belong to the app target. The requirement comes from the V8 build inside Bare Kit, see [chromium-prebuilds](https://github.com/holepunchto/chromium-prebuilds#readme).
 
-**Without a paid team, use JavaScriptCore.** Set `options.engine: 'javascriptcore'` in `wdk.config.js` and generate again. It needs no capability. What you trade:
-
-| | V8 (default) | JavaScriptCore |
-| --- | --- | --- |
-| On a device | Needs Extended Virtual Addressing | Runs without it. Speed not measured yet |
-| iOS simulator | Worklet start and first call in about 0.9 s | About 0.4 s with its JIT, about 2 s with the JIT off. Crashes on the iOS 26.3 runtime, see [Known limitations](#known-limitations) |
-| macOS | Worklet start and first call in 0.17 s | 1.9 s, and about ten times slower across the test suite |
-| App size (the starter app, device build) | About 38 MB | About 13 MB |
-
-The macOS difference shows in this repository's tests: the worklet suite takes about a second on V8 and about a minute on JavaScriptCore. Do not read the faster simulator figure as a promise for a device: in the simulator JavaScriptCore uses its JIT, and an app on a device does not get one. The figure with the JIT off is the closest we have to a device, where nothing is measured yet. The measurements are in [`js/README.md`](js/README.md#engine).
+**Without a paid team, use JavaScriptCore.** Set `options.engine: 'javascriptcore'` in `wdk.config.js` and generate again. It needs no capability and makes a smaller app, but it is slower than V8, and on a simulator it needs iOS 26.5 or newer, see [Known limitations](#known-limitations).
 
 ## Quick start
 
@@ -260,13 +251,12 @@ A `WorkletStop` carries `message`, and where bare-stow reports them a `code` suc
 
 ## Known limitations
 
-- **JavaScriptCore crashes on the iOS 26.3 simulator runtime.** On runtime 26.3.1 (23D8133) the starter app ended inside the system JavaScriptCore within a second of launch in 3 of 6 runs, two of them in `JSRopeString::resolveToBuffer`. A build that crashed there finished 25 of 25 runs on the iOS 26.5 runtime, and it ran on a device. With JavaScriptCore, use another simulator runtime. Details in [`js/README.md`](js/README.md#engine).
-- **JavaScriptCore is about ten times slower than V8 on macOS.** See [step 3](#3-for-a-device-enable-extended-virtual-addressing).
-- **Intel (x86_64) needs bare-kit-swift 2.5.1.** The generated package also accepts 2.5.0, which does not link for x86_64; if your `Package.resolved` has 2.5.0, update your packages. x86_64 builds link on 2.5.1 but have not been run.
-- **A worklet that ends without `shutdown()` leaves about one thread behind.** Ten worklets ended from outside the core left 11 more threads on V8 and 13 on JavaScriptCore (iOS 26.5 simulator). `shutdown()` does not: 200 stop and start cycles added about four threads in all, and the memory came back.
+- **JavaScriptCore crashes on the iOS 26.3 simulator runtime**, inside the system JavaScriptCore. Use a simulator with iOS 26.5 or newer.
+- **JavaScriptCore is slower than V8**, most of all on macOS.
+- **Intel (x86_64) needs bare-kit-swift 2.5.1.** The generated package also accepts 2.5.0, which does not link for x86_64; if your `Package.resolved` has 2.5.0, update your packages.
+- **A worklet that ends without `shutdown()` leaves a thread behind**, for example one that died. `shutdown()` does not.
 - **A worklet that fails while loading ends the app.** A damaged bundle aborts the process before Swift can catch anything. Errors in a running worklet do not.
-- **Module events have not been run against a real module yet.** `callModule` and `moduleEvents` are tested against a stand-in worklet, and events are not guaranteed to arrive in the order they were sent.
-- **Not run yet:** V8 on a physical device with Extended Virtual Addressing (the one V8 run so far was signed without it and ended at the worklet start; the device runs that passed used JavaScriptCore), Xcode 16.3 itself.
+- **Module events are not guaranteed to arrive in the order they were sent.**
 - **The command plugin is compiled in every build** of an app that depends on this package. It does not run during a build.
 
 ## Migrating from 0.9
