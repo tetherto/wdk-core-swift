@@ -1,13 +1,31 @@
 {
-  "originHash" : "6caade4d48b66cf90ec3b189864ec3643457df44e770a3f5b08692d98c78d673",
+  "originHash" : "1caedfa9a9ffb55730e1bafc565d28de3976b9b6353a6a1c411337ea60d11f9a",
   "pins" : [
     {
-      "identity" : "bare-kit-swift",
+      "identity" : "bare-rpc-swift",
       "kind" : "remoteSourceControl",
-      "location" : "https://github.com/holepunchto/bare-kit-swift",
+      "location" : "https://github.com/holepunchto/bare-rpc-swift",
       "state" : {
-        "revision" : "ef26bbde9bb47eaebeb4e50944306b4ff23934ce",
-        "version" : "1.0.0"
+        "revision" : "10c176c0a5c8d780e0a0f3aabb633c2cf943a633",
+        "version" : "3.0.0"
+      }
+    },
+    {
+      "identity" : "bare-stow-host-swift",
+      "kind" : "remoteSourceControl",
+      "location" : "https://github.com/holepunchto/bare-stow-host-swift",
+      "state" : {
+        "revision" : "79e7421ba0af0b76125ec54626f4dfd581d3ec6a",
+        "version" : "0.2.2"
+      }
+    },
+    {
+      "identity" : "compact-encoding-swift",
+      "kind" : "remoteSourceControl",
+      "location" : "https://github.com/holepunchto/compact-encoding-swift",
+      "state" : {
+        "revision" : "d2cad883517936cab16a440a847f656b4e119762",
+        "version" : "1.0.1"
       }
     }
   ],

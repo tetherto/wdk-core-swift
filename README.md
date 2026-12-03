@@ -1,222 +1,136 @@
 # WdkCore
 
-A Swift Package for the [Tether WDK](https://github.com/Tetherto/wdk) (Wallet Development Kit). Provides a clean async/await API for wallet operations, key management, and multi-chain interactions on iOS and macOS.
-
-Supported networks: EVM (Ethereum, Polygon, Arbitrum, Sepolia, etc.), Bitcoin, Solana, and ERC-4337.
+A Swift package for the [Tether WDK](https://github.com/Tetherto/wdk) (Wallet Development Kit). It gives an app an async/await API for wallet operations, key management and multi-chain calls on iOS and macOS. The wallet code runs in a JavaScript worklet inside your app; `WdkCore` starts it, talks to it and replaces it when it stops.
 
 For the broader WDK ecosystem, see the [WDK documentation](https://docs.wdk.tether.io/).
 
-> **Renamed from `WdkSwiftCore`.** The module, the library product and the main type are now `WdkCore`, matching [`wdk-core-kotlin`](https://github.com/Tetherto/wdk-core-kotlin). To migrate, change `import WdkSwiftCore` to `import WdkCore`, `WdkSwiftCore(...)` to `WdkCore(...)`, and the product name in your project to `WdkCore`. The repository and the package URL stay `wdk-core-swift`.
+> **1.0.0-beta.1 is a new line.** It runs on [bare-stow](https://github.com/holepunchto/bare-stow) and replaces the 0.9 setup (bundle, addons and BareKit placed by hand). Coming from 0.9, read [Migrating from 0.9](#migrating-from-09).
 
-## Integration Guide
+## How it fits together
 
-`WdkCore` is a Swift package plus three runtime artifacts that live in your app:
+Your app uses two Swift packages:
 
-| Artifact                     | What it is                                                                   |
-| ---------------------------- | ---------------------------------------------------------------------------- |
-| **BareKit.xcframework**      | The Bare runtime that hosts the JavaScript worklet                           |
-| **Worklet bundle**           | `wdk-worklet.mobile.bundle` (iOS) or `wdk-worklet.macos.bundle` (macOS)      |
-| **Native addon frameworks**  | One framework per native dependency (crypto, networking, filesystem, etc.)   |
+| Package | Where it comes from | What it holds |
+| --- | --- | --- |
+| `WdkCore` | this repository, by version | The API, the errors, the worklet lifecycle |
+| `WdkWorklet` | generated in your repository from `wdk.config.js` | The worklet bundle, the code that starts it, the native addons, and the dependency on Bare Kit |
 
-You describe your networks in one file, and `xcodegen generate` builds and wires everything else. The work is done by the pinned JavaScript workspace in this repository's [`js/`](js/README.md) directory, so the bundle, the addons and the Swift package always come from the same revision.
+Your code imports `WdkWorklet`, which brings `WdkCore` with it, and creates the client with `WdkCore()`.
 
-> **Supported stack.** BareKit **2.5.5** with the **V8** engine, `@tetherto/wdk-worklet-bundler` and `@tetherto/pear-wrk-wdk` **1.0.0-beta.17** (JSON-RPC transport), `bare-kit-swift` **1.x**. BareKit 2.5.5 is the latest BareKit this package supports. BareKit 3.x is a different distribution that needs [bare-stow](https://github.com/holepunchto/bare-stow) and arrives with the rework tracked in [tetherto/wdk-worklet-bundler#84](https://github.com/tetherto/wdk-worklet-bundler/issues/84); the setup refuses it. JavaScriptCore builds of BareKit 2.x are available through a documented switch. It is discouraged because of a known crash on iOS 26, see [`js/README.md`](js/README.md#javascriptcore).
+## Requirements
 
-You need [XcodeGen](https://github.com/yonaskolb/XcodeGen) on your `PATH` (`brew install xcodegen`), Node.js `^22.21.0` or `>=24.9.0` with npm, and git.
+- iOS 15+ or macOS 13+. Intel (x86_64) builds need bare-kit-swift 2.5.1 or newer, see [Known limitations](#known-limitations).
+- Xcode 16.3 or newer. Developed and tested on Xcode 27.1.
+- To generate the worklet package: Node.js `^22.21.0` or `>=24.9.0` with npm, and git.
+- To run on a device with V8: the Extended Virtual Addressing capability, which needs a paid developer team. Without one, use JavaScriptCore. See [step 3](#3-for-a-device-enable-extended-virtual-addressing).
 
-### Step 1: Describe your networks
+## Setup
 
-Create `wdk.config.js` in the root of your app:
+### 1. Describe your networks
+
+Create `wdk.config.js` next to your `Package.swift`, your `.xcodeproj` or your `project.yml`:
 
 ```js
 module.exports = {
-  transport: 'jsonrpc',
+  transport: 'bare-rpc',
+  language: 'swift',
 
-  // A network name is the blockchain identifier you pass to initializeWDK() and getAddress().
+  // A network name is the identifier you pass to initializeWDK() and getAddress().
   networks: {
     ethereum: { package: '@tetherto/wdk-wallet-evm' },
     bitcoin: { package: '@tetherto/wdk-wallet-btc' }
   },
 
   options: {
-    targets: ['ios-arm64', 'ios-arm64-simulator', 'ios-x64-simulator'],
-    swiftTarget: 'MyApp', // the Xcode target that embeds the addons
-    convertEsmToCjs: true // keep true: harmless on V8, required by any CJS-only engine (JSC, QuickJS)
+    engine: 'v8',
+    targets: ['ios-arm64', 'ios-arm64-simulator']
   }
 }
 ```
 
-Do not add an `output` section: the setup decides where the results go. The wallet packages listed in [`js/package.json`](js/package.json) are pinned to tested versions. Any other package you name is installed on the fly at its latest version.
+Leave `output` out: the bundler's default is `wdk-worklet/`, next to this file, and the plugin and the script expect the package there. For macOS the targets are `darwin-arm64` and `darwin-x64`. The wallet packages you name, and `@tetherto/wdk`, are installed at their latest version. Only the worklet, the bundler and the runtime are pinned, see [`js/README.md`](js/README.md#pinned-dependencies).
 
-### Step 2: Wire it into `project.yml`
+### 2. Generate the worklet package
+
+Pick the form that matches your project. All three run the same script and write the same two folders: `wdk-worklet/` (the package) and `.wdk/` (the JavaScript toolchain, which ignores itself in git).
+
+#### A Swift package
+
+Add `WdkCore` to your `Package.swift`, then run the command plugin:
+
+```swift
+.package(url: "https://github.com/tetherto/wdk-core-swift", from: "1.0.0-beta.1")
+```
+
+```bash
+swift package --allow-writing-to-package-directory --allow-network-connections all \
+  generate-wdk-worklet
+```
+
+The plugin generates `wdk-worklet/` and adds it, with its product `WdkWorklet`, to your target. Pass `--target <name>` when several targets could take it, and `--generate-only` to leave `Package.swift` alone.
+
+**Commit `wdk-worklet/`.** A manifest that names a folder that is not there does not resolve, so a fresh clone could not even run the plugin.
+
+#### An Xcode app project
+
+Add this repository under **File > Add Package Dependencies**. Then right-click the project in the navigator and choose **GenerateWdkWorklet**. Xcode asks for permission to write to the project folder and to use the network. The command generates `wdk-worklet/` and adds `WdkWorklet` to your app target. If the project file is not in the shape it expects, it changes nothing and prints the step to do by hand.
+
+Commit `wdk-worklet/` here too.
+
+#### XcodeGen
+
+XcodeGen writes the project file again on every run, so declare the package in `project.yml` and generate it in the pre hook:
 
 ```yaml
-# XcodeGen reads includes before it runs the preGenCommand that writes addons.yml, so the
-# include is off in the first pass and on in the second pass the postGenCommand starts.
-include:
-  - path: addons/addons.yml
-    enable: ${WDK_ADDONS_READY}
-
 packages:
-  WdkCore:
-    url: https://github.com/tetherto/wdk-core-swift
-    exactVersion: 0.9.0
+  WdkWorklet:
+    path: wdk-worklet
 
 options:
-  # Builds the bundle, the addons and BareKit with the wdk-core-swift revision named above.
   preGenCommand: |
-    [ "$WDK_INNER" = 1 ] && exit 0
-    set -e
-    core_field() {
-      awk -v key="$1:" '
-        /^  WdkCore:/ { inside = 1; next }
-        inside && /^ ? ?[^ #]/ { inside = 0 }
-        inside && $1 == key { sub(/^[^:]*:[ ]*/, ""); sub(/[ ]+#.*$/, ""); print; exit }
-      ' project.yml | tr -d "\"'"
-    }
-    core_path=$(core_field path)
-    if [ -n "$core_path" ]; then
-      bootstrap="$core_path/js/scripts/bootstrap-app.sh"
-      set --
-    else
-      core_url=$(core_field url)
-      core_ref=""
-      for key in branch revision exactVersion version; do
-        [ -n "$core_ref" ] || core_ref=$(core_field "$key")
-      done
-      if [ -z "$core_url" ] || [ -z "$core_ref" ]; then
-        echo "project.yml: packages.WdkCore needs 'path', or 'url' with 'branch', 'revision' or 'exactVersion'" >&2
-        exit 1
-      fi
-      [ -d .wdk-core-swift/.git ] || git clone --quiet "$core_url" .wdk-core-swift
-      git -C .wdk-core-swift remote set-url origin "$core_url"
-      bootstrap=.wdk-core-swift/js/scripts/bootstrap-app.sh
-      if [ ! -x "$bootstrap" ]; then
-        # A clone starts on the default branch, which may not have the js/ workspace yet:
-        # move it to the requested revision before looking for the script.
-        git -C .wdk-core-swift fetch --quiet --tags origin
-        for candidate in "origin/$core_ref" "$core_ref" "v$core_ref"; do
-          git -C .wdk-core-swift checkout --quiet --detach "$candidate" 2>/dev/null && break
-        done
-      fi
-      set -- --core-ref "$core_ref"
-    fi
-    if [ ! -x "$bootstrap" ]; then
-      echo "project.yml: $bootstrap not found. This setup needs a wdk-core-swift revision that has the js/ workspace." >&2
-      exit 1
-    fi
-    # The engine is the last word before "$@". V8 is the default and the tested one, see js/README.md.
-    "$bootstrap" --platform ios --app-root "$PWD" --engine v8 "$@"
-  # Second pass: generates the project again, this time with addons/addons.yml included.
-  # If it fails, the project of the first pass (which has no addons) is removed.
-  postGenCommand: |
-    [ "$WDK_INNER" = 1 ] && exit 0
-    WDK_INNER=1 WDK_ADDONS_READY=true xcodegen generate --quiet && exit 0
-    code=$?
-    rm -rf MyApp.xcodeproj
-    exit $code
-
-name: MyApp
+    [ -d .wdk-core-swift/.git ] || git clone --quiet --branch v1.0.0-beta.1 https://github.com/tetherto/wdk-core-swift .wdk-core-swift
+    .wdk-core-swift/js/scripts/bootstrap-app.sh --app-root . --core-ref v1.0.0-beta.1
 
 targets:
   MyApp:
-    type: application
-    platform: iOS
-    deploymentTarget: "15.0"
-    settings:
-      base:
-        GENERATE_INFOPLIST_FILE: YES
-        PRODUCT_BUNDLE_IDENTIFIER: com.example.MyApp  # use your own
     dependencies:
-      - framework: frameworks/BareKit.xcframework
-      - package: WdkCore
-        product: WdkCore
-    sources:
-      - path: MyApp
-      - path: wdk-worklet.mobile.bundle
-        buildPhase: resources
+      - package: WdkWorklet
+        product: WdkWorklet
 ```
 
-The setup reads the `WdkCore` entry under `packages`, so the revision is named once:
+Here the hook regenerates the package, so ignore it: add `wdk-worklet/` and `.wdk-core-swift/` to your `.gitignore`. [wdk-starter-swift](https://github.com/Tetherto/wdk-starter-swift) is a complete app that uses this form.
 
-- `url` with `branch`, `revision` or `exactVersion`: a clone of that revision is kept in `.wdk-core-swift/` for its `js/` workspace. Xcode downloads the Swift package separately, as usual. A version range such as `from:` is not accepted, because it does not name one revision.
-- `path`: a local checkout of this repository is used as it is. Handy when you work on both.
+> **Until `1.0.0-beta.1` is tagged**, use the branch instead: `feat/bare-stow-core` in both lines of the hook, and a `WdkCore` entry under `packages` with the same `url` and `branch`, so that it takes the place of the release the generated package asks for.
 
-When you copy the two commands into your own project, three things must match it: the package key is `WdkCore`, indented by two spaces under `packages:`; the spec file is named `project.yml`; and the `rm -rf` line of the `postGenCommand` names your project. The commands are plain `sh` and avoid `${...}`, which XcodeGen would expand itself.
+In all three forms a second run generates nothing again and works offline while the configuration and the pinned toolchain are unchanged. `WDK_REFRESH=1` forces a new generation.
 
-Add the generated files to your `.gitignore`:
+### 3. For a device: enable Extended Virtual Addressing
 
-```gitignore
-*.xcodeproj
-.wdk-core-swift/
-addons/
-frameworks/BareKit.xcframework
-frameworks/.barekit-release
-wdk-worklet.mobile.bundle
-```
+With V8, an app that runs on a device must be signed with the Extended Virtual Addressing capability. Without it the app ends at the first worklet start with `Fatal process out of memory: Failed to reserve virtual memory for process-wide V8 pointer compression cage`. Simulators and macOS are not affected, so the first sign is a crash on a phone.
 
-### Step 3: Generate and build
+- **In Xcode:** the app target > **Signing & Capabilities** > **+ Capability** > **Extended Virtual Addressing**. This adds `com.apple.developer.kernel.extended-virtual-addressing` to the app's entitlements.
+- **It needs a paid developer team.** Xcode does not offer the capability to a free personal team.
+- **With XcodeGen** the project is written again on every run: declare the entitlement in `project.yml`, or add the capability again after generating.
 
-```bash
-xcodegen generate
-xcodebuild build -project MyApp.xcodeproj -scheme MyApp \
-  -destination 'platform=iOS Simulator,name=iPhone 17 Pro,OS=26.3.1' \
-  CODE_SIGNING_ALLOWED=NO
-```
+The package cannot do this for you, because entitlements belong to the app target. The requirement comes from the V8 build inside Bare Kit, see [chromium-prebuilds](https://github.com/holepunchto/chromium-prebuilds#readme).
 
-The first `xcodegen generate` installs the JavaScript toolchain, builds the bundle and the addons for your `wdk.config.js`, and downloads the BareKit release (about 400 MB, once, kept in `~/Library/Caches/wdk-core-swift`). After that:
+**Without a paid team, use JavaScriptCore.** Set `options.engine: 'javascriptcore'` in `wdk.config.js` and generate again. It needs no capability and makes a smaller app, but it is slower than V8, and on a simulator it needs iOS 26.5 or newer, see [Known limitations](#known-limitations).
 
-- Running it again is instant and works offline while nothing changed.
-- Edit `wdk.config.js` and run it again to change networks. The addon set follows your networks: one framework per native dependency of the wallet packages you enabled.
-- `WDK_REFRESH=1 xcodegen generate` rebuilds everything. With a `branch` it also moves the clone to the newest commit of that branch.
-- Run plain `xcodegen generate` from the directory of `project.yml`. Options such as `--spec`, `--project` and `--use-cache` are not passed on to the second pass.
-
-Include `OS=` (or use `id=<udid>`) in the `xcodebuild` destination when several simulators share a name, otherwise `xcodebuild` reports the destination as ambiguous.
-
-> **Xcode 26 and later:** the Command Line Tools ship the iOS SDK without the simulator platform. If `xcodebuild` fails with "Supported platforms for the buildables in the current scheme is empty", run `xcodebuild -downloadPlatform iOS` once (several GB).
-
-### Without XcodeGen
-
-Clone this repository anywhere and run the same script by hand:
-
-```bash
-git clone --branch v0.9.0 https://github.com/tetherto/wdk-core-swift
-wdk-core-swift/js/scripts/bootstrap-app.sh --platform ios --app-root /path/to/MyApp
-```
-
-It leaves `wdk-worklet.mobile.bundle`, `addons/` and `frameworks/BareKit.xcframework` in your app (`--help` lists the options, including `--platform macos`). Then, in the Xcode IDE:
-
-1. **BareKit.xcframework**: drag it into your project. In your target's **General > Frameworks, Libraries, and Embedded Content**, set it to **Embed & Sign**.
-2. **Worklet bundle**: drag it into the project navigator and make sure it appears in **Build Phases > Copy Bundle Resources**.
-3. **Addon xcframeworks**: drag all of `addons/*.xcframework` into your project and set them to **Embed & Sign**.
-
-Add this repository under **File > Add Package Dependencies** with the dependency rule **Exact Version** `0.9.0` for the `WdkCore` Swift API, then build and run.
-
-## Example
-
-[**wdk-starter-swift**](https://github.com/Tetherto/wdk-starter-swift) is a minimal iOS app that integrates `WdkCore` end to end: create or import a wallet, derive Ethereum (Sepolia) and Bitcoin addresses, fetch balances, call arbitrary WDK methods, and dispose.
-
-It follows the XcodeGen flow described above, so it does not depend on the Xcode IDE: `xcodegen generate` followed by `xcodebuild` for a simulator destination, and it can equally be opened in Xcode. Use it as a reference for `wdk.config.js`, the `project.yml` hooks, and where the worklet bundle and `BareKit.xcframework` live in the tree.
-
-## Quick Start
+## Quick start
 
 ```swift
-import WdkCore
+import WdkWorklet
 
-// Initialize
 let wdk = WdkCore()
 
-// Create a new wallet
+// Create a wallet and show the mnemonic for backup
 let entropy = try await wdk.generateEntropyAndEncrypt(wordCount: 12)
-
-// Show the mnemonic to the user for backup
 let mnemonic = try await wdk.getMnemonicFromEntropy(
     encryptedEntropy: entropy.encryptedEntropyBuffer,
     encryptionKey: entropy.encryptionKey
 )
-print("Backup phrase: \(mnemonic)")
 
-// Initialize WDK with network configuration
+// Initialize the wallet with your networks
 let config = """
 {
     "networks": {
@@ -233,199 +147,142 @@ try await wdk.initializeWDK(
     config: config
 )
 
-// Get an address
 let address = try await wdk.getAddress(network: "ethereum")
-print("Address: \(address)")
-
-// Get balance
 let balance = try await wdk.getBalance(network: "ethereum")
-print("Balance: \(balance)")
 
-// Release the wallet when done. The worklet keeps running and `wdk` can be
-// initialized again; see Known Limitations before creating a second instance.
+// Lock the wallet: wipes the seed, keeps the worklet running
 try await wdk.dispose()
 ```
 
-## API Reference
+## API
 
-### Initialization
+`WdkCore` is `Sendable`: one instance can be shared between tasks and actors. The worklet starts with the first call.
+
+| Method | Description |
+| --- | --- |
+| `WdkCore(startTimeout:)` | Creates the client. `startTimeout` is how long a worklet may take to start (default 20 s) |
+| `workletStart()` | Starts the worklet now instead of on the first call |
+| `shutdown()` | Stops the worklet and returns its exit code. The next call starts a new one |
+| `generateEntropyAndEncrypt(wordCount:)` | New mnemonic (12 or 24 words). Returns an `EntropyResult`: `encryptionKey`, `encryptedSeedBuffer`, `encryptedEntropyBuffer` |
+| `getMnemonicFromEntropy(encryptedEntropy:encryptionKey:)` | Decrypts the entropy to the mnemonic phrase |
+| `getSeedAndEntropyFromMnemonic(mnemonic:)` | Converts an existing mnemonic to the same three encrypted values |
+| `initializeWDK(encryptionKey:encryptedSeed:config:)` | Initializes the wallet with keys and network configuration |
+| `registerWallet(config:)` | Adds wallets to an initialized wallet. Returns the blockchains registered |
+| `registerProtocol(config:)` | Adds a protocol to an initialized wallet |
+| `resetWallets(config:)` | Registers some networks again with a new configuration, keeping the seed |
+| `dispose(blockchains:)` | Wipes the seed and the wallets, or only the named blockchains. The worklet keeps running |
+| `getAddress(network:accountIndex:timeout:)` | The account address, as a string |
+| `getBalance(network:accountIndex:timeout:)` | The account balance, as a string |
+| `callMethod(methodName:network:accountIndex:args:options:timeout:)` | Calls any method of an account |
+| `callModule(methodName:module:args:timeout:)` | Calls a method of a module bundled with the worklet |
+| `moduleEvents(module:)` | An `AsyncStream` of the events the modules send, of one module or of all |
+
+Every method apart from the initializer is `async`, and all but `shutdown()` and `moduleEvents` can throw. `config`, `args` and `options` are JSON strings. `callMethod` and `callModule` return the result as parsed JSON (`Any`).
+
+### Deadlines
+
+| Calls | Deadline |
+| --- | --- |
+| `workletStart`, `generateEntropyAndEncrypt`, `getMnemonicFromEntropy`, `getSeedAndEntropyFromMnemonic` | 30 s (`WdkCore.defaultReadTimeout`) |
+| `getAddress`, `getBalance` | `timeout`, 30 s by default |
+| `callMethod`, `callModule` | `timeout`, none by default |
+| `initializeWDK`, `registerWallet`, `registerProtocol`, `resetWallets`, `dispose` | none |
+
+`callMethod` has no default because the core cannot tell a read from a send by the method name. Pass `timeout:` yourself for reads, and leave it out for anything that signs or sends.
+
+`timeout` is in seconds. `nil` waits without a deadline, and a negative value counts as 0. A first call also waits for the worklet to start, which has its own limit (`startTimeout`).
+
+A call that runs out of time throws `WDKError.timeout` and the worklet keeps running. **A send that timed out can still go out**: check the account before sending again.
+
+### Cancelling a call
+
+There is no cancel method: cancel the Swift task that awaits the call.
 
 ```swift
-// Default: auto-detects platform bundle
-//   macOS → wdk-worklet.macos.bundle
-//   iOS   → wdk-worklet.mobile.bundle
-let wdk = WdkCore()
+let balance = Task { try await wdk.getBalance(network: "ethereum") }
 
-// Custom bundle name
-let wdk = WdkCore(bundleName: "my-custom-worklet")
+// later, for example when the user leaves the screen
+balance.cancel()
 
-// Custom bundle path (for frameworks, test targets, or app extensions)
-let wdk = WdkCore(bundlePath: "/path/to/wdk-worklet.mobile.bundle")
+do {
+    _ = try await balance.value
+} catch is CancellationError {
+    // the call was cancelled; the worklet keeps running
+}
 ```
 
-### Wallet Lifecycle
+The call throws `CancellationError`, not a `WDKError`, and the worklet is told to stop handling the request. A method that already started may still finish, so the rule for sends is the same as for a timeout. A call made in SwiftUI's `.task` is cancelled this way when its view goes away.
 
-| Method                                                    | Description                                                                                          |
-| --------------------------------------------------------- | ---------------------------------------------------------------------------------------------------- |
-| `workletStart()`                                          | Start the worklet explicitly (otherwise started automatically on first use)                          |
-| `generateEntropyAndEncrypt(wordCount:)`                   | Generate a new mnemonic (12 or 24 words) and return encrypted entropy                                |
-| `getMnemonicFromEntropy(encryptedEntropy:encryptionKey:)` | Decrypt entropy to get the mnemonic phrase                                                           |
-| `getSeedAndEntropyFromMnemonic(mnemonic:)`                | Convert an existing mnemonic to encrypted seed + entropy                                             |
-| `initializeWDK(encryptionKey:encryptedSeed:config:)`      | Initialize WDK with keys and network configuration                                                   |
-| `dispose(blockchains:)`                                   | Wipe the seed and the registered wallets inside the worklet, or only the named blockchains. The worklet keeps running (see [Known Limitations](#known-limitations)) |
-
-### Account Operations
-
-| Method                                                      | Description                           |
-| ----------------------------------------------------------- | ------------------------------------- |
-| `getAddress(network:accountIndex:)`                         | Get the account address for a network |
-| `getBalance(network:accountIndex:)`                         | Get the account balance for a network |
-| `callMethod(methodName:network:accountIndex:args:options:)` | Call any WDK method on an account     |
-
-### Dynamic Registration
-
-| Method                      | Description                                 |
-| --------------------------- | ------------------------------------------- |
-| `registerWallet(config:)`   | Register additional wallet types at runtime |
-| `registerProtocol(config:)` | Register additional protocols at runtime    |
-
-## Error Handling
-
-Most failures are thrown as `WDKError`, with the cases below. Errors from reading the bundle file and from BareKit's IPC are passed on unchanged, for example a `CocoaError` when `bundlePath` names a missing file.
+## Errors
 
 ```swift
 public enum WDKError: Error {
-    case ipcError(String)
-    case rpcError(code: String, message: String)
-    case invalidResponse(String)
-    case bundleNotFound(String)
+    case worklet(WorkletFailure)       // the worklet answered with an error
+    case timeout                       // no answer within the deadline
+    case workletStopped(WorkletStop)   // the worklet could not start, died or was shut down
+    case invalidResponse(String)       // an answer the core cannot read
 }
 ```
 
-## Known Limitations
-
-These apply to the 0.9 line, which runs on BareKit 2.x.
-
-### A `WdkCore` instance is never torn down
-
-Create one `WdkCore` for the lifetime of the process and reuse it. An instance that has started its worklet stays in memory until the process exits, even after `dispose()` and after the app releases its last reference to it: the worklet, its thread and its JavaScript heap remain. In our measurements each abandoned instance kept about 35 MB on the iOS simulator and about 55 MB on macOS. The amount depends on the bundle.
-
-To change wallet, initialize the same instance again instead of creating a new one:
+A `WorkletFailure` carries `code`, `name`, `message`, `details` and `reason`, so you can branch without reading the message:
 
 ```swift
-// Leaves the old worklet in memory
-try await wdk.dispose()
-wdk = WdkCore()
-
-// Reuses the worklet
-try await wdk.dispose()
-try await wdk.initializeWDK(encryptionKey: newKey, encryptedSeed: newSeed, config: config)
-```
-
-A full `dispose()` wipes the seed and the registered wallets inside the worklet, and `initializeWDK` then builds the new wallet in the same worklet.
-
-Replace the instance only when it can no longer be used:
-
-- Reading from the worklet failed. Every later call on the instance then throws the error that ended the reading.
-- A call never returns. Calls have no timeout and cannot be cancelled on this line.
-
-After a read failure, the replaced instance is released and its worklet terminated once the app drops its last reference to it. After a call that never returns, it stays in memory until the process exits.
-
-**Why this is not fixed on this line.** Ending a worklet means closing its IPC while the instance is waiting to read from it, and with BareKit 2.5.5, the last 2.x release, that can crash the process. Ending the worklet without closing the IPC leaks file descriptors and leaves the reader spinning. BareKit 3.0 reworked the IPC lifecycle, but it has no Objective-C API and this package does not support it yet. Teardown, call timeouts and cancellation are planned with the move to BareKit 3.x in [#24](https://github.com/tetherto/wdk-core-swift/issues/24). The missing teardown is tracked in [#13](https://github.com/tetherto/wdk-core-swift/issues/13).
-
-### `WdkCore` is not `Sendable`
-
-In the Swift 6 language mode, the compiler rejects an instance that is stored in an actor or a `@MainActor` type, or that is shared between concurrent tasks, with `sending 'self.wdk' risks causing data races`. The instance supports concurrent calls, so mark the property or the global that holds it `nonisolated(unsafe)`:
-
-```swift
-@MainActor
-final class WalletModel {
-    nonisolated(unsafe) private let wdk = WdkCore()
+do {
+    _ = try await wdk.callMethod(methodName: "sendTransaction", network: "bitcoin", args: args)
+} catch WDKError.worklet(let failure) where failure.reason == "INSUFFICIENT_BALANCE" {
+    // failure.code == .walletError, failure.name == "TransactionError"
+} catch WDKError.worklet(let failure) where failure.code == .wdkManagerInit {
+    // no wallet in the worklet: call initializeWDK again
 }
 ```
 
-A target that builds in the Swift 5 language mode compiles without it.
+The codes are `internalError`, `wdkManagerInit`, `badRequest`, `methodNotAllowed`, `decryptionFailed`, `walletError`, `protocolError` and `moduleError`. `details` holds the simple properties of the thrown error, for example the `code` and `shortMessage` of an ethers error.
 
-### An uncaught JavaScript error inside the worklet ends the app
+A `WorkletStop` carries `message`, and where bare-stow reports them a `code` such as `"WORKER_EXITED"` and the `exitCode`. A cancelled call throws `CancellationError` instead of a `WDKError`.
 
-An error thrown by a wallet call comes back to Swift as `WDKError.rpcError`. An error that nothing catches inside the worklet is different: the worklet runs in the app's process, and the process is aborted (signal 6). Swift cannot catch it. We have only seen this with a test worklet that throws when a request arrives, on macOS with BareKit 2.5.5 on V8, not with the WDK worklet. Keeping the app alive when the worklet crashes is part of [#24](https://github.com/tetherto/wdk-core-swift/issues/24).
+## When the worklet stops
 
-## Architecture
+- **It is replaced on the next call**, not at once. The calls that were waiting, and the wallet changes queued behind them, throw `workletStopped`.
+- **A new worklet has no wallet.** Every wallet call answers `wdkManagerInit` until you call `initializeWDK` again. The core does not keep your keys to do it for you.
+- **The first call after a death either throws once or is already answered by the new worklet.** Handle both: treat `workletStopped` and `wdkManagerInit` as "initialize again". Initialize once for all the calls that are waiting: a second `initializeWDK` while reads are running can make a read fail with `walletError`.
+- **`initializeWDK` can return while the worklet is going away.** If a shutdown or a death overlaps it, the call may succeed on a worklet that is gone a moment later. The next call then answers `wdkManagerInit`.
+- **To lock or switch a wallet, use `dispose()`**, which keeps the worklet. `shutdown()` is for releasing the worklet itself.
+- **Wallet changes run in order.** `initializeWDK`, `registerWallet`, `registerProtocol`, `resetWallets` and `dispose` made on one instance are sent one after another. Other calls run concurrently.
 
-```
-Your App
-  │
-  ├── WdkCore (Swift, async/await API)
-  │     │
-  │     ├── JSON-RPC 2.0 over length-prefixed IPC
-  │     │
-  │     └── BareKit (Worklet + IPC)
-  │           │
-  │           ├── wdk-worklet.{mobile,macos}.bundle (JavaScript worklet)
-  │           │
-  │           └── native addon xcframeworks
-  │                 (crypto, networking, filesystem, etc. — one per native dependency)
-  │
-  └── BareKit.xcframework (Bare runtime — from holepunchto/bare-kit)
-```
+## Known limitations
 
-## Running the Tests
+- **JavaScriptCore crashes on the iOS 26.3 simulator runtime**, inside the system JavaScriptCore. Use a simulator with iOS 26.5 or newer.
+- **JavaScriptCore is slower than V8**, most of all on macOS.
+- **Intel (x86_64) needs bare-kit-swift 2.5.1.** The generated package also accepts 2.5.0, which does not link for x86_64; if your `Package.resolved` has 2.5.0, update your packages.
+- **A worklet that ends without `shutdown()` leaves a thread behind**, for example one that died. `shutdown()` does not.
+- **A worklet that fails while loading ends the app.** A damaged bundle aborts the process before Swift can catch anything. Errors in a running worklet do not.
+- **Module events are not guaranteed to arrive in the order they were sent.**
+- **The command plugin is compiled in every build** of an app that depends on this package. It does not run during a build.
 
-The test suite runs on macOS against a real worklet bundle and the addon frameworks. One command does everything from a clean checkout:
+## Migrating from 0.9
+
+| 0.9 | 1.0.0-beta.1 |
+| --- | --- |
+| Bundle, addon frameworks and `BareKit.xcframework` placed in the app | One generated package, `wdk-worklet/` |
+| `import WdkCore`, `WdkCore(bundleName:bundlePath:)` | `import WdkWorklet`, `WdkCore()` |
+| `transport: 'jsonrpc'` in `wdk.config.js` | `transport: 'bare-rpc'`, `language: 'swift'` |
+| `WDKError.ipcError`, `.rpcError(code:message:)`, `.bundleNotFound` | `.workletStopped`, `.worklet`, and nothing for the bundle |
+| A call with no answer waits forever | Read calls throw `.timeout` after 30 s |
+| An instance is never torn down; a failed one is dead | `shutdown()`; a stopped worklet is replaced on the next call |
+| `nonisolated(unsafe)` to share an instance in Swift 6 | `WdkCore` is `Sendable` |
+| iOS 14 | iOS 15, Xcode 16.3 or newer |
+| No capability needed on a device | Extended Virtual Addressing on the app, see [step 3](#3-for-a-device-enable-extended-virtual-addressing) |
+| `bootstrap-app.sh --platform … --engine …` | `bootstrap-app.sh --app-root`; the engine and the hosts come from `options` |
+
+Every other method keeps its name, its parameters and its result type. The texts of `localizedDescription` are unchanged.
+
+## Running the tests
 
 ```bash
 ./Scripts/test-with-frameworks.sh
 ```
 
-It builds the bundle and the addons for [`js/wdk.config.macos.js`](js/wdk.config.macos.js) and fetches BareKit (both through `js/scripts/bootstrap-app.sh`, which does nothing when they are up to date), fixes the addon rpaths and re-signs them (`Scripts/prepare-macos-frameworks.sh`, see [Troubleshooting](#troubleshooting)), packs the small fixture worklets of `Tests/Fixtures/` into bundles, and runs `swift test` with BareKit linked. Arguments are passed on to `swift test`, and `WDK_REFRESH=1` forces a rebuild. Plain `swift test` does not work: it cannot find BareKit.
-
-The generated files are git-ignored:
-
-```
-Frameworks/BareKit.xcframework                  # BareKit 2.x, V8
-Tests/Resources/macos/wdk-worklet.macos.bundle
-Tests/Resources/macos/Frameworks/*.framework
-Tests/Resources/macos/fixtures/*.bundle
-```
-
-While it runs, the test helper symlinks the addon frameworks into the working directory so the Bare runtime can `dlopen` them, and it owns the `bare-*.framework` and `sodium-*.framework` names in the repository root. It replaces existing links with those names and removes its temporary links afterwards. If you stage your own frameworks for testing, clean them up before running the helper.
-
-## Troubleshooting
-
-**`'BareKit/BareKit.h' file not found` when building.** The compiler did not find a BareKit 2.x framework. Either `frameworks/BareKit.xcframework` is missing, or it is a BareKit 3.x framework, which has no Objective-C API (it only ships `bare-kit.h`). Remove it and run `xcodegen generate` again to fetch the supported release. In this repository, run the tests through `./Scripts/test-with-frameworks.sh`.
-
-**Swift errors about `Worklet` inside `WdkCore.swift`** (a call that can throw, or wrong argument labels on `start`). The build resolved `bare-kit-swift` 2.x, which wraps Bare Kit v3. This package requires 1.x and declares it in `Package.swift`. Remove any override of that dependency in your project, delete your `Package.resolved`, and resolve packages again.
-
-**The setup refuses a BareKit release or framework.** Only BareKit 2.x release tags (`v2.<minor>.<patch>`) are accepted, and a framework found in `frameworks/` must expose the Bare Kit v2 API. See the supported stack at the top of the [Integration Guide](#integration-guide).
-
-**Xcode refuses the addon frameworks with a code signature error.** Frameworks copied or dragged out of the bundler output lose their signature, and `install_name_tool` invalidates it too. Re-sign them ad hoc:
-
-```bash
-# iOS xcframeworks in your app
-find addons -name '*.framework' -type d -exec codesign -s - --force {} \;
-
-# macOS test frameworks in this repo
-./Scripts/prepare-macos-frameworks.sh
-```
-
-**`BareKit.xcframework` is blocked by Gatekeeper.** Archives downloaded from GitHub releases carry the `com.apple.quarantine` attribute, which can make the linker or `dyld` reject the framework. The setup strips it. For a framework you downloaded yourself:
-
-```bash
-xattr -dr com.apple.quarantine path/to/BareKit.xcframework
-```
-
-**Worklet fails to boot with a signal 6 abort.** Common causes:
-
-- An addon cannot `dlopen` a sibling. Check that every framework the bundle needs is present and, on macOS, that the rpath fix above has been applied.
-- The `bare-node-runtime` pin was removed or raised. See the pinned dependencies in [`js/README.md`](js/README.md#pinned-dependencies).
-- On JavaScriptCore only: the bundle contains ES modules. The console shows `Uncaught (in promise) createModule@[native code]` with a `bare-module` stack ending in a `require` from the worklet. Keep `options.convertEsmToCjs: true` in `wdk.config.js` and regenerate.
-
-## Requirements
-
-- iOS 14.0+ / macOS 13.0+
-- Swift 5.10+ (Xcode 15.3+; the full IDE, or just the Command Line Tools plus [XcodeGen](https://github.com/yonaskolb/XcodeGen))
-- For the setup: Node.js `^22.21.0` or `>=24.9.0` with npm, git, and XcodeGen 2.46+ on your `PATH`
-- BareKit 2.5.5 (V8), fetched by the setup
+It runs the unit tests, which need no worklet, then generates the worklet package of [`Tests/Integration`](Tests/Integration) and runs the tests against a real worklet on macOS. Arguments are passed on to `swift test`. `WDK_TEST_CONFIG=wdk.config.javascriptcore.js` runs the worklet tests on JavaScriptCore. The pinned toolchain is described in [`js/README.md`](js/README.md).
 
 ## License
 
