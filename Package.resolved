@@ -15,8 +15,8 @@
       "kind" : "remoteSourceControl",
       "location" : "https://github.com/holepunchto/bare-stow-host-swift",
       "state" : {
-        "revision" : "a3048fd78b3635e249bdd81fd59e0dcdd7d12b60",
-        "version" : "0.2.1"
+        "revision" : "79e7421ba0af0b76125ec54626f4dfd581d3ec6a",
+        "version" : "0.2.2"
       }
     },
     {

@@ -25,7 +25,7 @@ let package = Package(
         // bare-kit-swift: on tools 5.10 it cannot select a trait, so it would turn on V8 next
         // to an app's JavaScriptCore, and that app does not build.
         .package(url: "https://github.com/holepunchto/bare-rpc-swift", from: "3.0.0"),
-        .package(url: "https://github.com/holepunchto/bare-stow-host-swift", .upToNextMinor(from: "0.2.1"))
+        .package(url: "https://github.com/holepunchto/bare-stow-host-swift", .upToNextMinor(from: "0.2.2"))
     ],
     targets: [
         .target(
