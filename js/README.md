@@ -49,8 +49,8 @@ An app can only include one engine.
 
 [`package.json`](./package.json) pins what the generated package and `WdkCore` must agree on, and `package-lock.json` is committed, so a fresh clone resolves the same toolchain. Run `./Scripts/test-with-frameworks.sh` before changing any of them.
 
-- **`@tetherto/wdk-worklet-bundler` and `@tetherto/pear-wrk-wdk` are pinned to commits** until the releases with the bare-stow work are published. They decide the commands `WdkCore` sends and the package it runs.
+- **`@tetherto/wdk-worklet-bundler` and `@tetherto/pear-wrk-wdk` 1.0.0-rc.0** decide the commands `WdkCore` sends and the package it runs.
 - **`bare-stow-runtime` 0.1.2 and `bare-wdk-runtime` 3.0.2** are the runtime the worklet runs on.
-- **`bare-node-runtime` is redirected to `bare-wdk-runtime`** by an override. The published wallet packages still import the old name, which does not run on JavaScriptCore.
+- **`bare-node-runtime` is redirected to `bare-wdk-runtime`** by an override. `@tetherto/wdk-wallet-multisig-squads` still imports the old name, which does not run on JavaScriptCore.
 
 **`@tetherto/wdk` and the wallet and protocol packages are not pinned.** The bundler installs the ones your configuration needs at their latest version, the first time it runs. They stay at that version in `.wdk` until the pinned toolchain changes or you delete the folder. To hold one at a version, add it to `package.json` in a fork of this repository.

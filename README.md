@@ -100,8 +100,6 @@ targets:
 
 Here the hook regenerates the package, so ignore it: add `wdk-worklet/` and `.wdk-core-swift/` to your `.gitignore`. [wdk-starter-swift](https://github.com/Tetherto/wdk-starter-swift) is a complete app that uses this form.
 
-> **Until `1.0.0-beta.1` is tagged**, use the branch instead: `feat/bare-stow-core` in both lines of the hook, and a `WdkCore` entry under `packages` with the same `url` and `branch`, so that it takes the place of the release the generated package asks for.
-
 In all three forms a second run generates nothing again and works offline while the configuration and the pinned toolchain are unchanged. `WDK_REFRESH=1` forces a new generation.
 
 ### 3. For a device: enable Extended Virtual Addressing
@@ -274,7 +272,7 @@ A `WorkletStop` carries `message`, and where bare-stow reports them a `code` suc
 | No capability needed on a device | Extended Virtual Addressing on the app, see [step 3](#3-for-a-device-enable-extended-virtual-addressing) |
 | `bootstrap-app.sh --platform … --engine …` | `bootstrap-app.sh --app-root`; the engine and the hosts come from `options` |
 
-Every other method keeps its name, its parameters and its result type. The texts of `localizedDescription` are unchanged.
+Every other method keeps its name and its result type, and calls written for 0.9 compile unchanged: `getAddress`, `getBalance` and `callMethod` only gain an optional `timeout`. The texts of `localizedDescription` are unchanged.
 
 ## Running the tests
 
