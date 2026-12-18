@@ -1,177 +1,80 @@
 import Testing
 import Foundation
-import BareKit
-@testable import WdkCore
+import BareRPC
+import WdkCore
 
-/// Test suite for WdkCore functionality
-/// These tests need a macOS worklet bundle and addon frameworks under
-/// Tests/Resources/macos/ (generated with wdk-worklet-bundler, platforms: ["macos"]),
-/// prepared with ./Scripts/prepare-macos-frameworks.sh and run via
-/// ./Scripts/test-with-frameworks.sh. See "Running the Tests" in the README.
+/// Test suite for WdkCore functionality that needs no worklet: the worklet is a FakeWorklet.
+/// Run with `swift test`. The tests against a real worklet are in
+/// Tests/Integration and run via ./Scripts/test-with-frameworks.sh.
 
-// MARK: - IPC Tests
-
-/// Location of a fixture of Tests/Fixtures/, which Scripts/test-with-frameworks.sh packs into a
-/// bundle. A packed bundle starts on every engine; plain source aborts on the JavaScriptCore
-/// build of BareKit 2.5.5.
-private func fixtureBundleURL(_ name: String) -> URL {
-    URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
-        .appendingPathComponent("Tests/Resources/macos/fixtures/\(name).bundle")
+/// The error a start closure of these tests throws.
+private struct StartFailure: Error, Equatable {
+    let attempt: Int
 }
 
-/// Starts `worklet` from the fixture `name`.
-private func startFixture(_ name: String, on worklet: Worklet) throws {
-    let url = fixtureBundleURL(name)
-    worklet.start(filename: url.path, source: try Data(contentsOf: url))
-}
+/// The fake worklets the start closure of a test started, in the order they were started.
+private final class StartedWorklets: @unchecked Sendable {
+    private let lock = NSLock()
+    private var worklets: [FakeWorklet] = []
+    private var startAttempts = 0
 
-@Test("IPC echo with simple JS", .timeLimit(.minutes(1)))
-func testIPCEchoSimple() async throws {
-    let worklet = Worklet()
-
-    try startFixture("echo", on: worklet)
-
-    let ipc = IPC(worklet: worklet)
-
-    let ready = try await ipc.read()
-    let readyStr = ready.flatMap { String(data: $0, encoding: .utf8) }
-    #expect(readyStr == "READY")
-
-    let msg = "Hello from Swift!"
-    try await ipc.write(data: msg.data(using: .utf8)!)
-
-    let echo = try await ipc.read()
-    let echoStr = echo.flatMap { String(data: $0, encoding: .utf8) }
-    #expect(echoStr == msg)
-
-    worklet.terminate()
-}
-
-@Test("IPC with loaded JS", .timeLimit(.minutes(1)))
-func testIPCWithLoadedJS() async throws {
-    let worklet = Worklet()
-
-    try startFixture("hello", on: worklet)
-
-    let ipc = IPC(worklet: worklet)
-
-    let data = try await ipc.read()
-    let msg = data.flatMap { String(data: $0, encoding: .utf8) }
-
-    worklet.terminate()
-    #expect(msg == "HELLO_FROM_MODULE")
-}
-
-@Test("FramedEcho", .timeLimit(.minutes(1)))
-func testFramedEcho() async throws {
-    let worklet = Worklet()
-
-    try startFixture("framed-echo", on: worklet)
-    let ipc = IPC(worklet: worklet)
-
-    let ready = try await ipc.read()
-    let readyStr = ready.flatMap { String(data: $0, encoding: .utf8) }
-    #expect(readyStr == "READY")
-
-    let msg = "Hello framed!"
-    let msgData = msg.data(using: .utf8)!
-    var length = UInt32(msgData.count).bigEndian
-    let frame = Data(bytes: &length, count: 4) + msgData
-    try await ipc.write(data: frame)
-
-    let resp = try await ipc.read()
-    if let resp = resp {
-        let payload = String(data: resp.dropFirst(4), encoding: .utf8) ?? "nil"
-        #expect(payload == msg)
-    }
-
-    worklet.terminate()
-}
-
-// MARK: - Error Edge Cases (no worklet started)
-
-@Test("Bundle not found throws error")
-func testBundleNotFound() async {
-    let wdk = WdkCore(bundleName: "nonexistent-bundle")
-
-    do {
-        _ = try await wdk.generateEntropyAndEncrypt(wordCount: 12)
-        Issue.record("Should have thrown bundleNotFound error")
-    } catch WDKError.bundleNotFound(let message) {
-        #expect(message.contains("nonexistent-bundle"))
-    } catch {
-        Issue.record("Wrong error type: \(error)")
-    }
-}
-
-// MARK: - Initialization
-
-@Test("Initialization is retried after the bundle path is repaired", .timeLimit(.minutes(1)))
-func testInitializationRetriedAfterBundlePathRepaired() async throws {
-    // Arrange: a client whose bundle does not exist yet.
-    let directory = FileManager.default.temporaryDirectory
-        .appendingPathComponent(UUID().uuidString, isDirectory: true)
-    try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-    defer { try? FileManager.default.removeItem(at: directory) }
-    let bundleURL = directory.appendingPathComponent("pong.bundle")
-    let wdk = WdkCore(bundlePath: bundleURL.path)
-
-    // Act: the first call fails, then the bundle appears and the same client is used again.
-    var firstError: Error?
-    do {
-        try await wdk.workletStart()
-    } catch {
-        firstError = error
-    }
-    try FileManager.default.copyItem(at: fixtureBundleURL("pong"), to: bundleURL)
-    let reply = try await wdk.callMethod(methodName: "ping", network: "none")
-
-    // Assert
-    #expect((firstError as? CocoaError)?.code == .fileReadNoSuchFile)
-    #expect(reply as? String == "pong")
-}
-
-/// A plain run checks that every call is answered. The race between concurrent first calls is
-/// only reported under ThreadSanitizer, so run this test with it:
-/// `./Scripts/test-with-frameworks.sh --sanitize=thread --filter testConcurrentFirstCallsShareOneInitialization`
-/// ThreadSanitizer may also report bare-kit-swift's IPC.swift: rarely for this test alone, and
-/// so far always over the whole suite. That one is a false alarm that fails a run in which
-/// every test passes. Only a report that names WdkCore.swift matters here.
-@Test("Concurrent first calls share one initialization", .timeLimit(.minutes(1)))
-func testConcurrentFirstCallsShareOneInitialization() async throws {
-    // Arrange: a client that no call has started yet.
-    let wdk = WdkCore(bundlePath: fixtureBundleURL("pong").path)
-    let callCount = 1024
-    let longestDelay = 128
-
-    // Act: each call first yields a different number of times, so the calls arrive before,
-    // during and after the initialization.
-    let replies = try await withThrowingTaskGroup(of: String?.self) { group in
-        for index in 0..<callCount {
-            group.addTask {
-                for _ in 0..<(index % longestDelay) {
-                    await Task.yield()
-                }
-                return try await wdk.callMethod(methodName: "ping", network: "none") as? String
-            }
+    /// Counts one more run of the start closure.
+    /// - Returns: The number of runs so far, this one included.
+    func attempt() -> Int {
+        lock.withLock {
+            startAttempts += 1
+            return startAttempts
         }
-        var replies: [String?] = []
-        for try await reply in group {
-            replies.append(reply)
-        }
-        return replies
     }
 
-    // Assert
-    #expect(replies == Array(repeating: "pong", count: callCount))
+    /// Starts one more fake worklet and returns its session.
+    func start(
+        _ behaviour: FakeWorklet.Behaviour = .answers,
+        holding: Set<UInt> = [],
+        register: (CommandRouter) -> Void
+    ) async throws -> WdkSession {
+        let worklet = try await FakeWorklet(behaviour, holding: holding, register: register)
+        lock.withLock { worklets.append(worklet) }
+        return worklet.session
+    }
+
+    /// The number of runs of the start closure counted with `attempt()`.
+    var attempts: Int { lock.withLock { startAttempts } }
+
+    var count: Int { lock.withLock { worklets.count } }
+
+    subscript(index: Int) -> FakeWorklet { lock.withLock { worklets[index] } }
 }
 
-// MARK: - Reader Failure
+/// The bare-rpc ids of the commands these tests name.
+private enum Command {
+    static let callMethod: UInt = 3
+    static let initializeWDK: UInt = 6
+    static let resetWdkWallets: UInt = 10
+    static let callModule: UInt = 11
+    static let moduleEvent: UInt = 12
+}
+
+/// The stop of a fake worklet that crashed with the exit code 1.
+private let workerExited = WDKError.WorkletStop(
+    code: "WORKER_EXITED", message: "Worker exited with code 1", exitCode: 1
+)
+
+/// The description of `WDKError.timeout`.
+private let timeoutDescription = "Timeout: the worklet did not answer within the deadline of the call"
+
+/// Waits until `condition` holds. Gives up after five seconds, so that a test whose condition
+/// never holds fails on its assertions instead of hanging.
+private func eventually(_ condition: @escaping @Sendable () -> Bool) async {
+    for _ in 0..<5_000 where !condition() {
+        try? await Task.sleep(for: .milliseconds(1))
+    }
+}
 
 /// Describes how `call` ended: the description of the error it threw, or a note that it
-/// returned or is still pending. A pending call cannot be cancelled, so awaiting it directly
-/// would hang the test run instead of failing it.
-private func outcome(of call: @escaping () async throws -> Void) async -> String? {
+/// returned or is still pending. Awaiting a pending call directly would hang the test run
+/// instead of failing it.
+private func outcome(of call: @escaping @Sendable () async throws -> Void) async -> String? {
     let (outcomes, continuation) = AsyncStream<String>.makeStream()
     Task {
         do {
@@ -188,438 +91,548 @@ private func outcome(of call: @escaping () async throws -> Void) async -> String
     return await outcomes.first { _ in true }
 }
 
-@Test("Calls made after the reader failed throw the error that ended it", .timeLimit(.minutes(1)))
-func testCallsAfterReaderFailureThrowReaderError() async throws {
-    // Arrange: a worklet whose first reply is a frame of length zero, which ends the reader.
-    let wdk = WdkCore(bundlePath: fixtureBundleURL("zero-length-reply").path)
+/// Returns the `WDKError` that `call` throws, or `nil` if it throws another error or none.
+private func wdkError(of call: @Sendable () async throws -> Void) async -> WDKError? {
+    do {
+        try await call()
+        return nil
+    } catch {
+        return error as? WDKError
+    }
+}
 
-    // Act: the first call is in flight when the reader ends, the second is made afterwards.
-    let firstOutcome = await outcome { try await wdk.workletStart() }
-    let secondOutcome = await outcome {
-        _ = try await wdk.callMethod(methodName: "ping", network: "none")
+/// Makes a `callMethod` call and returns its answer as a string.
+private func ping(_ wdk: WdkCore) async throws -> String? {
+    try await wdk.callMethod(methodName: "ping", network: "none") as? String
+}
+
+// MARK: - Start
+
+@Test("A start that fails throws its error to the call, as a worklet that is not running", .timeLimit(.minutes(1)))
+func testStartFailureIsThrown() async {
+    // Arrange: a client whose worklet cannot start.
+    let wdk = WdkCore(start: { _ in throw StartFailure(attempt: 1) })
+
+    // Act
+    let thrown = await wdkError { _ = try await wdk.generateEntropyAndEncrypt(wordCount: 12) }
+
+    // Assert
+    #expect(thrown == .workletStopped(WDKError.WorkletStop(code: nil, message: "StartFailure(attempt: 1)")))
+}
+
+@Test("The start is retried after it failed", .timeLimit(.minutes(1)))
+func testStartRetriedAfterFailure() async throws {
+    // Arrange: a client whose worklet cannot start the first time.
+    let worklets = StartedWorklets()
+    let wdk = WdkCore(start: { register in
+        let attempt = worklets.attempt()
+        if attempt == 1 {
+            throw StartFailure(attempt: attempt)
+        }
+        return try await worklets.start(register: register)
+    })
+
+    // Act: the first call fails, then the same client is used again.
+    let firstError = await wdkError { try await wdk.workletStart() }
+    let reply = try await ping(wdk)
+
+    // Assert
+    #expect(firstError == .workletStopped(WDKError.WorkletStop(code: nil, message: "StartFailure(attempt: 1)")))
+    #expect(reply == "pong")
+    #expect(worklets.attempts == 2)
+}
+
+/// A plain run checks that every call is answered and that the worklet started once. The race
+/// between concurrent first calls is only reported under ThreadSanitizer, so run this test
+/// with it:
+/// `swift test --sanitize=thread --filter testConcurrentFirstCallsShareOneStart`
+/// Only a report that names WdkCore.swift matters here.
+@Test("Concurrent first calls share one start", .timeLimit(.minutes(1)))
+func testConcurrentFirstCallsShareOneStart() async throws {
+    // Arrange: a client that no call has started yet.
+    let worklets = StartedWorklets()
+    let wdk = WdkCore(start: { register in try await worklets.start(register: register) })
+    let callCount = 1024
+    let longestDelay = 128
+
+    // Act: each call first yields a different number of times, so the calls arrive before,
+    // during and after the start.
+    let replies = try await withThrowingTaskGroup(of: String?.self) { group in
+        for index in 0..<callCount {
+            group.addTask {
+                for _ in 0..<(index % longestDelay) {
+                    await Task.yield()
+                }
+                return try await ping(wdk)
+            }
+        }
+        var replies: [String?] = []
+        for try await reply in group {
+            replies.append(reply)
+        }
+        return replies
     }
 
     // Assert
-    #expect(firstOutcome == "IPC Error: Invalid message length: 0")
-    #expect(secondOutcome == "IPC Error: Invalid message length: 0")
+    #expect(replies == Array(repeating: "pong", count: callCount))
+    #expect(worklets.count == 1)
 }
 
-// MARK: - Standalone WDK Test
+// MARK: - A worklet that stops by itself
 
-@Test("Minimal WDK bundle load", .timeLimit(.minutes(1)))
-func testMinimalWDKBundleLoad() async throws {
-    let wdk = WdkCore()
-    let result = try await wdk.generateEntropyAndEncrypt(wordCount: 12)
-    #expect(!result.encryptionKey.isEmpty)
+@Test("After the session failed, the call in flight throws its error and the next call gets a new worklet", .timeLimit(.minutes(1)))
+func testSessionFailureIsThrownAndWorkletReplaced() async throws {
+    // Arrange: a first worklet whose reply is a frame of length zero, which ends the session,
+    // and a second one that answers.
+    let worklets = StartedWorklets()
+    let wdk = WdkCore(start: { register in
+        try await worklets.start(worklets.count == 0 ? .sendsMalformedFrames : .answers, register: register)
+    })
+
+    // Act: the first call is in flight when the session ends, the second is made afterwards.
+    let firstOutcome = await outcome { try await wdk.workletStart() }
+    let reply = try await ping(wdk)
+    await worklets[0].stopped()
+
+    // Assert: the worklet whose session failed was still running, so it is stopped.
+    #expect(firstOutcome == "IPC Error: invalidMessage(\"Malformed frame\")")
+    #expect(reply == "pong")
+    #expect(worklets.count == 2)
+    #expect(worklets[0].wasStopped)
 }
 
-// MARK: - WDK Operations (shared worklet to avoid crash on re-creation)
-
-@Suite("WDK Operations", .serialized)
-struct WDKOperationTests {
-    // Single shared instance — worklet starts once and stays running.
-    // Creating/destroying multiple WDK worklets causes SIGSEGV due to
-    // async addon cleanup in the bare runtime.
-    nonisolated(unsafe) static let wdk = WdkCore()
-
-    @Test("Worklet starts successfully")
-    func testWorkletStarts() async throws {
-        let result = try await WDKOperationTests.wdk.generateEntropyAndEncrypt(wordCount: 12)
-
-        #expect(!result.encryptionKey.isEmpty)
-        #expect(!result.encryptedSeedBuffer.isEmpty)
-        #expect(!result.encryptedEntropyBuffer.isEmpty)
-    }
-
-    @Test("Custom bundle path works")
-    func testCustomBundlePath() async throws {
-        #if os(macOS)
-        let testPath = FileManager.default.currentDirectoryPath
-            + "/Tests/Resources/macos/wdk-worklet.macos.bundle"
-        #else
-        let testPath = FileManager.default.currentDirectoryPath
-            + "/Tests/Resources/ios/wdk-worklet.mobile.bundle"
-        #endif
-
-        // Use a separate instance for explicit path test — this is the ONLY
-        // extra instance we create, and it stays alive for the rest of the suite.
-        let wdk = WdkCore(bundlePath: testPath)
-        let result = try await wdk.generateEntropyAndEncrypt(wordCount: 12)
-        #expect(!result.encryptionKey.isEmpty)
-    }
-
-    @Test("Generate 12-word entropy")
-    func testGenerateEntropy12Words() async throws {
-        let result = try await WDKOperationTests.wdk.generateEntropyAndEncrypt(wordCount: 12)
-
-        #expect(!result.encryptionKey.isEmpty)
-        #expect(!result.encryptedSeedBuffer.isEmpty)
-        #expect(!result.encryptedEntropyBuffer.isEmpty)
-        #expect(Data(base64Encoded: result.encryptionKey) != nil)
-        #expect(Data(base64Encoded: result.encryptedSeedBuffer) != nil)
-    }
-
-    @Test("Generate 24-word entropy")
-    func testGenerateEntropy24Words() async throws {
-        let result = try await WDKOperationTests.wdk.generateEntropyAndEncrypt(wordCount: 24)
-
-        #expect(!result.encryptionKey.isEmpty)
-        #expect(!result.encryptedSeedBuffer.isEmpty)
-        #expect(!result.encryptedEntropyBuffer.isEmpty)
-    }
-
-    @Test("Get mnemonic from encrypted entropy")
-    func testGetMnemonicFromEntropy() async throws {
-        let wdk = WDKOperationTests.wdk
-        let entropy = try await wdk.generateEntropyAndEncrypt(wordCount: 12)
-
-        let mnemonic = try await wdk.getMnemonicFromEntropy(
-            encryptedEntropy: entropy.encryptedEntropyBuffer,
-            encryptionKey: entropy.encryptionKey
-        )
-
-        let words = mnemonic.split(separator: " ")
-        #expect(words.count == 12)
-
-        for word in words {
-            #expect(!word.isEmpty)
-            #expect(word.lowercased() == String(word))
-        }
-    }
-
-    @Test("Recover seed from mnemonic")
-    func testRecoverSeedFromMnemonic() async throws {
-        let wdk = WDKOperationTests.wdk
-        let originalEntropy = try await wdk.generateEntropyAndEncrypt(wordCount: 12)
-        let mnemonic = try await wdk.getMnemonicFromEntropy(
-            encryptedEntropy: originalEntropy.encryptedEntropyBuffer,
-            encryptionKey: originalEntropy.encryptionKey
-        )
-
-        let recovered = try await wdk.getSeedAndEntropyFromMnemonic(mnemonic: mnemonic)
-
-        #expect(!recovered.encryptionKey.isEmpty)
-        #expect(!recovered.encryptedSeedBuffer.isEmpty)
-        #expect(!recovered.encryptedEntropyBuffer.isEmpty)
-    }
-
-    @Test("Round-trip mnemonic conversion")
-    func testRoundTripMnemonic() async throws {
-        let wdk = WDKOperationTests.wdk
-        let entropy1 = try await wdk.generateEntropyAndEncrypt(wordCount: 12)
-        let mnemonic1 = try await wdk.getMnemonicFromEntropy(
-            encryptedEntropy: entropy1.encryptedEntropyBuffer,
-            encryptionKey: entropy1.encryptionKey
-        )
-
-        let entropy2 = try await wdk.getSeedAndEntropyFromMnemonic(mnemonic: mnemonic1)
-        let mnemonic2 = try await wdk.getMnemonicFromEntropy(
-            encryptedEntropy: entropy2.encryptedEntropyBuffer,
-            encryptionKey: entropy2.encryptionKey
-        )
-
-        #expect(mnemonic1 == mnemonic2)
-    }
-
-    @Test("Initialize WDK with basic config")
-    func testInitializeWDK() async throws {
-        let wdk = WDKOperationTests.wdk
-        let entropy = try await wdk.generateEntropyAndEncrypt(wordCount: 12)
-
-        let config = """
-        {
-          "networks": {
-            "ethereum": { "blockchain": "ethereum", "config": { "chainId": 1 } }
-          }
-        }
-        """
-
-        try await wdk.initializeWDK(
-            encryptionKey: entropy.encryptionKey,
-            encryptedSeed: entropy.encryptedSeedBuffer,
-            config: config
-        )
-    }
-
-    @Test("Initialize WDK with multiple wallets")
-    func testInitializeMultipleWallets() async throws {
-        let wdk = WDKOperationTests.wdk
-        let entropy = try await wdk.generateEntropyAndEncrypt(wordCount: 12)
-
-        let config = """
-        {
-          "networks": {
-            "ethereum": { "blockchain": "ethereum", "config": { "chainId": 1 } },
-            "polygon": { "blockchain": "polygon", "config": { "chainId": 137 } }
-          }
-        }
-        """
-
-        try await wdk.initializeWDK(
-            encryptionKey: entropy.encryptionKey,
-            encryptedSeed: entropy.encryptedSeedBuffer,
-            config: config
-        )
-    }
-
-    @Test("Get Ethereum address")
-    func testGetEthereumAddress() async throws {
-        let wdk = WDKOperationTests.wdk
-        let entropy = try await wdk.generateEntropyAndEncrypt(wordCount: 12)
-
-        let config = """
-        {
-          "networks": {
-            "ethereum": { "blockchain": "ethereum", "config": { "chainId": 1 } }
-          }
-        }
-        """
-
-        try await wdk.initializeWDK(
-            encryptionKey: entropy.encryptionKey,
-            encryptedSeed: entropy.encryptedSeedBuffer,
-            config: config
-        )
-
-        let address = try await wdk.getAddress(network: "ethereum")
-
-        #expect(address.hasPrefix("0x"))
-        #expect(address.count == 42)
-    }
-
-    @Test("Get address for different account indices")
-    func testGetAddressMultipleIndices() async throws {
-        let wdk = WDKOperationTests.wdk
-        let entropy = try await wdk.generateEntropyAndEncrypt(wordCount: 12)
-
-        let config = """
-        {
-          "networks": {
-            "ethereum": { "blockchain": "ethereum", "config": { "chainId": 1 } }
-          }
-        }
-        """
-
-        try await wdk.initializeWDK(
-            encryptionKey: entropy.encryptionKey,
-            encryptedSeed: entropy.encryptedSeedBuffer,
-            config: config
-        )
-
-        let address0 = try await wdk.getAddress(network: "ethereum", accountIndex: 0)
-        let address1 = try await wdk.getAddress(network: "ethereum", accountIndex: 1)
-
-        #expect(address0 != address1)
-        #expect(address0.hasPrefix("0x"))
-        #expect(address1.hasPrefix("0x"))
-    }
-
-    @Test("Deterministic address derivation")
-    func testDeterministicAddresses() async throws {
-        let wdk = WDKOperationTests.wdk
-        let testMnemonic = "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about"
-
-        let config = """
-        {
-          "networks": {
-            "ethereum": { "blockchain": "ethereum", "config": { "chainId": 1 } }
-          }
-        }
-        """
-
-        // First derivation
-        let entropy1 = try await wdk.getSeedAndEntropyFromMnemonic(mnemonic: testMnemonic)
-        try await wdk.initializeWDK(
-            encryptionKey: entropy1.encryptionKey,
-            encryptedSeed: entropy1.encryptedSeedBuffer,
-            config: config
-        )
-        let address1 = try await wdk.getAddress(network: "ethereum")
-
-        // Second derivation with same mnemonic (re-initializes WDK)
-        let entropy2 = try await wdk.getSeedAndEntropyFromMnemonic(mnemonic: testMnemonic)
-        try await wdk.initializeWDK(
-            encryptionKey: entropy2.encryptionKey,
-            encryptedSeed: entropy2.encryptedSeedBuffer,
-            config: config
-        )
-        let address2 = try await wdk.getAddress(network: "ethereum")
-
-        #expect(address1 == address2)
-    }
-
-    @Test("Get balance returns string format")
-    func testGetBalanceFormat() async throws {
-        let wdk = WDKOperationTests.wdk
-        let entropy = try await wdk.generateEntropyAndEncrypt(wordCount: 12)
-
-        let config = """
-        {
-          "networks": {
-            "ethereum": {
-              "blockchain": "ethereum",
-              "config": { "chainId": 1, "provider": "https://eth.llamarpc.com" }
-            }
-          }
-        }
-        """
-
-        try await wdk.initializeWDK(
-            encryptionKey: entropy.encryptionKey,
-            encryptedSeed: entropy.encryptedSeedBuffer,
-            config: config
-        )
-
-        do {
-            let balance = try await wdk.getBalance(network: "ethereum")
-
-            #expect(!balance.isEmpty)
-            #expect(balance == "0" || Double(balance) != nil || balance.contains("e"))
-        } catch {
-            // Network errors are acceptable in CI (no RPC endpoint)
-        }
-    }
-
-    @Test("Invalid word count throws error")
-    func testInvalidWordCount() async {
-        do {
-            _ = try await WDKOperationTests.wdk.generateEntropyAndEncrypt(wordCount: 15)
-            Issue.record("Should have thrown an error for invalid word count")
-        } catch WDKError.rpcError {
-            // Expected
-        } catch {
-            Issue.record("Unexpected error type: \(error)")
-        }
-    }
-
-    @Test("Invalid mnemonic throws error")
-    func testInvalidMnemonic() async {
-        do {
-            _ = try await WDKOperationTests.wdk.getSeedAndEntropyFromMnemonic(mnemonic: "invalid mnemonic phrase")
-            Issue.record("Should have thrown an error for invalid mnemonic")
-        } catch WDKError.rpcError {
-            // Expected
-        } catch {
-            Issue.record("Unexpected error type: \(error)")
-        }
-    }
-
-    @Test("Concurrent calls return correct responses", .timeLimit(.minutes(2)))
-    func testConcurrentCalls() async throws {
-        let wdk = WDKOperationTests.wdk
-        let entropy = try await wdk.generateEntropyAndEncrypt(wordCount: 12)
-
-        let config = """
-        {
-          "networks": {
-            "ethereum": { "blockchain": "ethereum", "config": { "chainId": 1 } },
-            "polygon": { "blockchain": "polygon", "config": { "chainId": 137 } }
-          }
-        }
-        """
-
-        try await wdk.initializeWDK(
-            encryptionKey: entropy.encryptionKey,
-            encryptedSeed: entropy.encryptedSeedBuffer,
-            config: config
-        )
-
-        async let ethAddress = wdk.getAddress(network: "ethereum", accountIndex: 0)
-        async let polyAddress = wdk.getAddress(network: "polygon", accountIndex: 0)
-        async let ethAddress1 = wdk.getAddress(network: "ethereum", accountIndex: 1)
-
-        let results = try await (ethAddress, polyAddress, ethAddress1)
-
-        #expect(results.0.hasPrefix("0x"))
-        #expect(results.0.count == 42)
-        #expect(results.1.hasPrefix("0x"))
-        #expect(results.1.count == 42)
-        #expect(results.2.hasPrefix("0x"))
-        #expect(results.2.count == 42)
-
-        // Same chain, different indices must differ
-        #expect(results.0 != results.2)
-
-        // Verify determinism: call again sequentially and compare
-        let ethAgain = try await wdk.getAddress(network: "ethereum", accountIndex: 0)
-        let polyAgain = try await wdk.getAddress(network: "polygon", accountIndex: 0)
-
-        #expect(results.0 == ethAgain)
-        #expect(results.1 == polyAgain)
-    }
-
-    @Test("Concurrent entropy generation", .timeLimit(.minutes(2)))
-    func testConcurrentEntropyGeneration() async throws {
-        let wdk = WDKOperationTests.wdk
-
-        async let entropy1 = wdk.generateEntropyAndEncrypt(wordCount: 12)
-        async let entropy2 = wdk.generateEntropyAndEncrypt(wordCount: 12)
-        async let entropy3 = wdk.generateEntropyAndEncrypt(wordCount: 12)
-
-        let results = try await (entropy1, entropy2, entropy3)
-
-        // All should succeed with non-empty values
-        #expect(!results.0.encryptionKey.isEmpty)
-        #expect(!results.1.encryptionKey.isEmpty)
-        #expect(!results.2.encryptionKey.isEmpty)
-
-        // Each generation should produce unique keys
-        #expect(results.0.encryptionKey != results.1.encryptionKey)
-        #expect(results.1.encryptionKey != results.2.encryptionKey)
-        #expect(results.0.encryptionKey != results.2.encryptionKey)
-    }
-
-    @Test("Dispose cleans up resources")
-    func testDispose() async throws {
-        let wdk = WDKOperationTests.wdk
-        let entropy = try await wdk.generateEntropyAndEncrypt(wordCount: 12)
-
-        let config = """
-        {
-          "networks": {
-            "ethereum": { "blockchain": "ethereum", "config": { "chainId": 1 } }
-          }
-        }
-        """
-
-        try await wdk.initializeWDK(
-            encryptionKey: entropy.encryptionKey,
-            encryptedSeed: entropy.encryptedSeedBuffer,
-            config: config
-        )
-
+@Test("When the worklet crashes, the call in flight throws and the next call gets a new worklet", .timeLimit(.minutes(1)))
+func testCrashWithCallInFlight() async throws {
+    // Arrange: a first worklet that answers nothing, and a second one that answers.
+    let worklets = StartedWorklets()
+    let wdk = WdkCore(start: { register in
+        try await worklets.start(worklets.count == 0 ? .silent : .answers, register: register)
+    })
+
+    // Act: the worklet crashes while a call waits for its answer.
+    async let pending = wdkError { try await wdk.workletStart() }
+    await eventually { worklets.count == 1 && worklets[0].requests.count == 1 }
+    worklets[0].crash(exitCode: 1)
+    let firstError = await pending
+    let reply = try await ping(wdk)
+
+    // Assert
+    #expect(firstError == .workletStopped(workerExited))
+    #expect(firstError?.localizedDescription == "IPC Error: Worker exited with code 1")
+    #expect(reply == "pong")
+    #expect(worklets.count == 2)
+}
+
+@Test("When the worklet crashes with no call in flight, a new worklet answers within two calls", .timeLimit(.minutes(1)))
+func testCrashWhileIdle() async throws {
+    // Arrange: a client with a worklet that already answered a call.
+    let worklets = StartedWorklets()
+    let wdk = WdkCore(start: { register in try await worklets.start(register: register) })
+    let firstReply = try await ping(wdk)
+
+    // Act: a call made in the instant the worklet goes may still reach it and fail; the one
+    // after it must not.
+    worklets[0].crash(exitCode: 1)
+    _ = try? await ping(wdk)
+    let reply = try await ping(wdk)
+
+    // Assert
+    #expect(firstReply == "pong")
+    #expect(reply == "pong")
+    #expect(worklets.count == 2)
+}
+
+// MARK: - Shutdown
+
+@Test("Shutdown stops the worklet and returns its exit code; the next call gets a new worklet", .timeLimit(.minutes(1)))
+func testShutdownStopsWorklet() async throws {
+    // Arrange: a client with a running worklet.
+    let worklets = StartedWorklets()
+    let wdk = WdkCore(start: { register in try await worklets.start(register: register) })
+    _ = try await ping(wdk)
+
+    // Act
+    let exitCode = await wdk.shutdown()
+    let stoppedBeforeNextCall = worklets[0].wasStopped
+    let reply = try await ping(wdk)
+
+    // Assert
+    #expect(exitCode == FakeWorklet.exitCodeWhenStopped)
+    #expect(stoppedBeforeNextCall)
+    #expect(reply == "pong")
+    #expect(worklets.count == 2)
+}
+
+@Test("Shutdown without a worklet returns nil and starts none", .timeLimit(.minutes(1)))
+func testShutdownWithoutWorklet() async {
+    // Arrange: a client that no call has started yet.
+    let worklets = StartedWorklets()
+    let wdk = WdkCore(start: { register in try await worklets.start(register: register) })
+
+    // Act
+    let exitCode = await wdk.shutdown()
+
+    // Assert
+    #expect(exitCode == nil)
+    #expect(worklets.count == 0)
+}
+
+@Test("Shutdown makes the call in flight throw", .timeLimit(.minutes(1)))
+func testShutdownWithCallInFlight() async throws {
+    // Arrange: a worklet that answers nothing, with a call waiting for its answer.
+    let worklets = StartedWorklets()
+    let wdk = WdkCore(start: { register in try await worklets.start(.silent, register: register) })
+    async let pending = outcome { try await wdk.workletStart() }
+    await eventually { worklets.count == 1 && worklets[0].requests.count == 1 }
+
+    // Act
+    let exitCode = await wdk.shutdown()
+    let pendingOutcome = await pending
+
+    // Assert
+    #expect(exitCode == FakeWorklet.exitCodeWhenStopped)
+    #expect(pendingOutcome == "IPC Error: channelClosed")
+}
+
+@Test("Releasing the client stops its worklet", .timeLimit(.minutes(1)))
+func testReleasedClientStopsWorklet() async throws {
+    // Arrange: a client with a running worklet, held by one reference. It made both kinds of
+    // call: one sent as it comes, and one queued as a wallet change.
+    let worklets = StartedWorklets()
+    var wdk: WdkCore? = WdkCore(start: { register in try await worklets.start(register: register) })
+    if let wdk {
+        _ = try await ping(wdk)
         try await wdk.dispose()
     }
+    let stoppedWhileHeld = worklets[0].wasStopped
 
-    @Test("Dispose specific blockchains keeps the others alive")
-    func testDisposePerBlockchain() async throws {
-        let wdk = WDKOperationTests.wdk
-        let entropy = try await wdk.generateEntropyAndEncrypt(wordCount: 12)
+    // Act
+    wdk = nil
+    await worklets[0].stopped()
 
-        let config = """
-        {
-          "networks": {
-            "ethereum": { "blockchain": "ethereum", "config": { "chainId": 1 } },
-            "polygon": { "blockchain": "polygon", "config": { "chainId": 137 } }
-          }
-        }
-        """
+    // Assert
+    #expect(!stoppedWhileHeld)
+    #expect(worklets[0].wasStopped)
+}
 
-        try await wdk.initializeWDK(
-            encryptionKey: entropy.encryptionKey,
-            encryptedSeed: entropy.encryptedSeedBuffer,
-            config: config
-        )
+// MARK: - Wallet Changes
 
-        try await wdk.dispose(blockchains: ["ethereum"])
+@Test("Calls that change the wallet are sent one after another; other calls are not held back", .timeLimit(.minutes(1)))
+func testWalletChangesAreSentInOrder() async throws {
+    // Arrange: a worklet that holds its answer to initializeWDK.
+    let worklets = StartedWorklets()
+    let wdk = WdkCore(start: { register in
+        try await worklets.start(holding: [Command.initializeWDK], register: register)
+    })
 
-        // If the blockchains argument is not passed through to the worklet,
-        // the handler falls back to a full dispose and polygon dies with it.
-        let polygonAddress = try await wdk.getAddress(network: "polygon")
-        #expect(polygonAddress.hasPrefix("0x"))
-        #expect(polygonAddress.count == 42)
+    // Act: dispose is called while initializeWDK waits for its answer, and so is a read call.
+    let initialize = Task { try await wdk.initializeWDK(encryptionKey: "key", encryptedSeed: "seed", config: "{}") }
+    await eventually { worklets.count == 1 && worklets[0].requests.count == 1 }
+    let dispose = Task { try await wdk.dispose() }
+    let reply = try await ping(wdk)
+    // Long enough for dispose to reach the worklet if it were not held back.
+    try await Task.sleep(for: .milliseconds(200))
+    let whileHeld = worklets[0].log
+    worklets[0].release(Command.initializeWDK)
+    try await initialize.value
+    try await dispose.value
 
-        // Full teardown still works after a partial dispose.
-        try await wdk.dispose()
+    // Assert
+    #expect(reply == "pong")
+    #expect(whileHeld == ["received 6", "received 3", "answered 3"])
+    #expect(worklets[0].log == [
+        "received 6", "received 3", "answered 3", "answered 6", "received 2", "answered 2"
+    ])
+}
+
+@Test("resetWallets sends the configuration with the reset command", .timeLimit(.minutes(1)))
+func testResetWalletsSendsCommand() async throws {
+    // Arrange
+    let worklets = StartedWorklets()
+    let wdk = WdkCore(start: { register in try await worklets.start(register: register) })
+
+    // Act
+    try await wdk.resetWallets(config: #"{"networks":{}}"#)
+
+    // Assert
+    #expect(worklets[0].requests == [
+        FakeWorklet.Request(command: Command.resetWdkWallets, params: #"{"config":"{\"networks\":{}}"}"#)
+    ])
+}
+
+@Test("When the worklet stops, the wallet changes that wait for their turn throw and reach no new worklet", .timeLimit(.minutes(1)))
+func testQueuedWalletChangesFailWithWorklet() async throws {
+    // Arrange: a worklet that holds its answer to initializeWDK, and a dispose that waits
+    // behind it.
+    let worklets = StartedWorklets()
+    let wdk = WdkCore(start: { register in
+        try await worklets.start(holding: [Command.initializeWDK], register: register)
+    })
+    async let initialize = wdkError {
+        try await wdk.initializeWDK(encryptionKey: "key", encryptedSeed: "seed", config: "{}")
     }
+    await eventually { worklets.count == 1 && worklets[0].requests.count == 1 }
+    async let dispose = wdkError { try await wdk.dispose() }
+    // Long enough for dispose to be queued.
+    try await Task.sleep(for: .milliseconds(200))
+
+    // Act
+    worklets[0].crash(exitCode: 1)
+    let initializeError = await initialize
+    let disposeError = await dispose
+
+    // Assert
+    #expect(initializeError == .workletStopped(workerExited))
+    #expect(disposeError == .workletStopped(workerExited))
+    #expect(worklets.count == 1)
+    #expect(worklets[0].log == ["received 6"])
+}
+
+// MARK: - Errors of the worklet
+
+@Test("An error of the worklet carries its code, name, message and details", .timeLimit(.minutes(1)))
+func testWorkletErrorIsStructured() async throws {
+    // Arrange: a worklet that rejects every request with the structured error of a wallet.
+    let rejection = #"{"code":"WALLET_ERROR","name":"TransactionError","message":"No unspent outputs available.","details":{"reason":"INSUFFICIENT_BALANCE","status":402,"retryable":false}}"#
+    let worklets = StartedWorklets()
+    let wdk = WdkCore(start: { register in
+        try await worklets.start(.rejects(message: rejection, code: "WALLET_ERROR"), register: register)
+    })
+
+    // Act
+    let thrown = await wdkError { _ = try await ping(wdk) }
+    var reason: String?
+    if case .worklet(let failure)? = thrown {
+        reason = failure.reason
+    }
+
+    // Assert
+    #expect(thrown == .worklet(WDKError.WorkletFailure(
+        code: .walletError,
+        name: "TransactionError",
+        message: "No unspent outputs available.",
+        details: ["reason": .string("INSUFFICIENT_BALANCE"), "status": .number(402), "retryable": .bool(false)]
+    )))
+    #expect(reason == "INSUFFICIENT_BALANCE")
+}
+
+@Test("A rejection without the structured error keeps the code and the text of the RPC layer", .timeLimit(.minutes(1)))
+func testWorkletErrorWithoutStructure() async throws {
+    // Arrange: a worklet that rejects every request as bare-rpc rejects an unknown command.
+    let worklets = StartedWorklets()
+    let wdk = WdkCore(start: { register in
+        try await worklets.start(.rejects(message: "Unknown command", code: "UNKNOWN_COMMAND"), register: register)
+    })
+
+    // Act
+    let thrown = await wdkError { _ = try await ping(wdk) }
+
+    // Assert
+    #expect(thrown == .worklet(WDKError.WorkletFailure(
+        code: WDKError.Code(rawValue: "UNKNOWN_COMMAND"), name: "Error", message: "Unknown command"
+    )))
+    #expect(thrown?.localizedDescription == "RPC Error [UNKNOWN_COMMAND]: Unknown command")
+}
+
+// MARK: - Modules
+
+@Test("callModule sends the module, the method and the arguments, and returns the parsed result", .timeLimit(.minutes(1)))
+func testCallModuleSendsCommand() async throws {
+    // Arrange
+    let worklets = StartedWorklets()
+    let wdk = WdkCore(start: { register in try await worklets.start(register: register) })
+
+    // Act
+    let result = try await wdk.callModule(methodName: "list", module: "addressBook", args: "[1]") as? String
+    let request = worklets[0].requests[0]
+    let params = try JSONDecoder().decode([String: String].self, from: Data(request.params.utf8))
+
+    // Assert
+    #expect(result == "pong")
+    #expect(request.command == Command.callModule)
+    #expect(params == ["module": "addressBook", "method": "list", "args": "[1]"])
+}
+
+@Test("moduleEvents delivers the events of the modules, to each stream those of its module", .timeLimit(.minutes(1)))
+func testModuleEvents() async throws {
+    // Arrange: a running worklet, a stream of every module and a stream of one module.
+    let worklets = StartedWorklets()
+    let wdk = WdkCore(start: { register in try await worklets.start(register: register) })
+    try await wdk.workletStart()
+    var allEvents = await wdk.moduleEvents().makeAsyncIterator()
+    var chatEvents = await wdk.moduleEvents(module: "chat").makeAsyncIterator()
+
+    // Act: the worklet sends an event of each of two modules.
+    await worklets[0].send(
+        event: Command.moduleEvent, #"{"module":"addressBook","event":"update","payload":"{\"count\":1}"}"#
+    )
+    let first = await allEvents.next()
+    await worklets[0].send(event: Command.moduleEvent, #"{"module":"chat","event":"message","payload":"null"}"#)
+    let second = await allEvents.next()
+    let chat = await chatEvents.next()
+
+    // Assert
+    #expect(first == WdkModuleEvent(module: "addressBook", event: "update", payload: #"{"count":1}"#))
+    #expect(second == WdkModuleEvent(module: "chat", event: "message", payload: "null"))
+    #expect(chat == WdkModuleEvent(module: "chat", event: "message", payload: "null"))
+}
+
+@Test("A stream of moduleEvents also receives the events of the worklet that replaced the first", .timeLimit(.minutes(1)))
+func testModuleEventsAfterRestart() async throws {
+    // Arrange: a stream made while the first worklet ran, and a second worklet.
+    let worklets = StartedWorklets()
+    let wdk = WdkCore(start: { register in try await worklets.start(register: register) })
+    try await wdk.workletStart()
+    var events = await wdk.moduleEvents().makeAsyncIterator()
+    await wdk.shutdown()
+    try await wdk.workletStart()
+
+    // Act
+    await worklets[1].send(event: Command.moduleEvent, #"{"module":"chat","event":"message","payload":"null"}"#)
+    let received = await events.next()
+
+    // Assert
+    #expect(received == WdkModuleEvent(module: "chat", event: "message", payload: "null"))
+}
+
+@Test("Releasing the client ends its streams of moduleEvents", .timeLimit(.minutes(1)))
+func testReleasedClientEndsModuleEvents() async throws {
+    // Arrange: a client held by one reference, and a stream of its events.
+    let worklets = StartedWorklets()
+    var wdk: WdkCore? = WdkCore(start: { register in try await worklets.start(register: register) })
+    var events = await wdk?.moduleEvents().makeAsyncIterator()
+
+    // Act
+    wdk = nil
+    let next = await events?.next()
+
+    // Assert
+    #expect(next == nil)
+}
+
+// MARK: - Deadlines
+
+@Test("A call with a deadline throws a timeout when the worklet does not answer in time", .timeLimit(.minutes(1)))
+func testCallMethodTimesOut() async throws {
+    // Arrange: a worklet that answers nothing.
+    let worklets = StartedWorklets()
+    let wdk = WdkCore(start: { register in try await worklets.start(.silent, register: register) })
+
+    // Act
+    let callOutcome = await outcome {
+        _ = try await wdk.callMethod(methodName: "getTokenBalance", network: "ethereum", timeout: 0.05)
+    }
+
+    // Assert
+    #expect(callOutcome == timeoutDescription)
+}
+
+@Test("getAddress and getBalance give their deadline to the call", .timeLimit(.minutes(1)))
+func testConvenienceCallsTimeOut() async throws {
+    // Arrange: a worklet that answers nothing.
+    let worklets = StartedWorklets()
+    let wdk = WdkCore(start: { register in try await worklets.start(.silent, register: register) })
+
+    // Act
+    let addressOutcome = await outcome { _ = try await wdk.getAddress(network: "ethereum", timeout: 0.05) }
+    let balanceOutcome = await outcome { _ = try await wdk.getBalance(network: "ethereum", timeout: 0.05) }
+
+    // Assert
+    #expect(addressOutcome == timeoutDescription)
+    #expect(balanceOutcome == timeoutDescription)
+}
+
+@Test("A deadline that is negative or not a number times out at once", .timeLimit(.minutes(1)))
+func testNegativeTimeout() async throws {
+    // Arrange: a worklet that answers nothing.
+    let worklets = StartedWorklets()
+    let wdk = WdkCore(start: { register in try await worklets.start(.silent, register: register) })
+
+    // Act
+    let negativeOutcome = await outcome { _ = try await wdk.getAddress(network: "ethereum", timeout: -1) }
+    let notANumberOutcome = await outcome { _ = try await wdk.getAddress(network: "ethereum", timeout: .nan) }
+
+    // Assert
+    #expect(negativeOutcome == timeoutDescription)
+    #expect(notANumberOutcome == timeoutDescription)
+}
+
+@Test("After a timeout the same worklet answers the next call", .timeLimit(.minutes(1)))
+func testTimeoutKeepsWorklet() async throws {
+    // Arrange: a worklet that holds its answer to callMethod.
+    let worklets = StartedWorklets()
+    let wdk = WdkCore(start: { register in
+        try await worklets.start(holding: [Command.callMethod], register: register)
+    })
+
+    // Act: a call times out, then another call is made on the same client.
+    let timedOut = await outcome {
+        _ = try await wdk.callMethod(methodName: "ping", network: "none", timeout: 0.05)
+    }
+    try await wdk.workletStart()
+
+    // Assert
+    #expect(timedOut == timeoutDescription)
+    #expect(worklets.count == 1)
+    #expect(!worklets[0].wasStopped)
+    #expect(worklets[0].log == ["received 3", "received 1", "answered 1"])
+
+    worklets[0].release(Command.callMethod)
+}
+
+// MARK: - Cancellation
+
+@Test("Cancelling a call throws a cancellation and keeps the worklet", .timeLimit(.minutes(1)))
+func testCancelledCall() async throws {
+    // Arrange: a call that waits for an answer the worklet holds.
+    let worklets = StartedWorklets()
+    let wdk = WdkCore(start: { register in
+        try await worklets.start(holding: [Command.callMethod], register: register)
+    })
+    let call = Task { try await ping(wdk) }
+    await eventually { worklets.count == 1 && worklets[0].requests.count == 1 }
+
+    // Act: the call is cancelled, then another call is made on the same client.
+    call.cancel()
+    var thrown: Error?
+    do {
+        _ = try await call.value
+    } catch {
+        thrown = error
+    }
+    try await wdk.workletStart()
+
+    // Assert
+    #expect(thrown is CancellationError)
+    #expect(worklets.count == 1)
+    #expect(worklets[0].log == ["received 3", "received 1", "answered 1"])
+
+    worklets[0].release(Command.callMethod)
+}
+
+@Test("Cancelling a call that changes the wallet lets the next one through", .timeLimit(.minutes(1)))
+func testCancelledWalletChange() async throws {
+    // Arrange: initializeWDK waits for an answer the worklet holds.
+    let worklets = StartedWorklets()
+    let wdk = WdkCore(start: { register in
+        try await worklets.start(holding: [Command.initializeWDK], register: register)
+    })
+    let initialize = Task { try await wdk.initializeWDK(encryptionKey: "key", encryptedSeed: "seed", config: "{}") }
+    await eventually { worklets.count == 1 && worklets[0].requests.count == 1 }
+
+    // Act: initializeWDK is cancelled, then dispose is called.
+    initialize.cancel()
+    var thrown: Error?
+    do {
+        try await initialize.value
+    } catch {
+        thrown = error
+    }
+    try await wdk.dispose()
+
+    // Assert
+    #expect(thrown is CancellationError)
+    #expect(worklets[0].log == ["received 6", "received 2", "answered 2"])
+
+    worklets[0].release(Command.initializeWDK)
 }
